@@ -15,6 +15,9 @@
 #include <string.h>
 #include <stdarg.h>
 #include <tlhelp32.h>
+#include <intrin.h>
+#pragma intrinsic(_ReturnAddress)
+double __cdecl sqrt(double);
 
 static char g_dir[MAX_PATH];      /* game folder, with trailing backslash */
 static char g_ini[MAX_PATH];
@@ -630,9 +633,14 @@ static void host_world_ready(void)
  * that comes with it undone). */
 typedef void (__cdecl *fn_pause)(BYTE, int);
 static fn_msgout o_gmsgout; static fn_pause g_stpause;
+static DWORD g_fade_t; static int g_fade_black;
 static int __cdecl my_game_msgout(int a, int msg, void *p1, void *p2)
 {
     static WORD seen[256]; static int nseen;
+    if (a == 3 && msg == 0x806B) {             /* 0.16.6: fade to black (p1 0) / back in (p1 1) */
+        static int flogs; g_fade_black = p1 == 0; g_fade_t = GetTickCount();
+        if (*V.mode == 4 && flogs++ < 40) logf("guest: screen fade %s (%p)", p1 ? "in" : "out to black", p2);
+    }
     if (*V.mode == 3 && a == 3 && msg >= 0x8000 && msg < 0x8100) {
         int k; for (k = 0; k < nseen; k++) if (seen[k] == msg) break;
         if (k == nseen && nseen < 256) {
@@ -776,6 +784,7 @@ static void hook_loadgame_to_newgame(void)
     logf("client: Load Game now runs New Game (the world comes from the host)");
 }
 
+static void hook_map_npcs(HMODULE game);
 static void install_hooks(void)
 {
     static int bind_done, lsm_done;
@@ -814,6 +823,8 @@ static void install_hooks(void)
             }
             if (!_stricmp(g_mode, "join") && GetPrivateProfileIntA("coop", "client_block_creates", 0, g_ini))
                 hook_client_creates(game);
+            if (!_stricmp(g_mode, "join") && GetPrivateProfileIntA("coop", "client_skip_map_npcs", 1, g_ini))
+                hook_map_npcs(game);
             if (!_stricmp(g_mode, "join")) {
                 g_send_filter_on = GetPrivateProfileIntA("coop", "client_send_filter", 1, g_ini);
                 g_world_ready_on = GetPrivateProfileIntA("coop", "client_world_ready", 1, g_ini);
@@ -1069,6 +1080,10 @@ static void sync_open(int host)
 }
 
 static void ext_recv(int host, BYTE *b, int n);
+static void dead_guest_rx(BYTE *b, int n);
+static void host_hold_rx(BYTE *b, int n);
+static void guest_apos_rx(BYTE *b, int n);
+static void host_sleep_rx(BYTE *b, int n);
 static void sync_host_tick(BYTE *g)
 {
     static DWORD last, seq; struct sync_pkt pk; struct sockaddr_in from; int fl = sizeof from, n, i;
@@ -1161,6 +1176,51 @@ static int dedupe_type(DWORD t)
 }
 
 static void tname(DWORD t, char *o) { o[0] = (char)(t >> 24); o[1] = (char)(t >> 16); o[2] = (char)(t >> 8); o[3] = (char)t; o[4] = 0; }
+
+/* ---- 0.16 guest: do not create NPCs/animals/bodies from our own map data at all (the host sends its own).
+ * The guest kept "removing" the same ~35 actors every 2 s (enpc 18, body 15, mhtm 2): mapCheckConditionPIDList
+ * (game +0xB6DF0, every 10 s) re-creates every map object whose spawn condition (time of day, trigger,
+ * dialog flag) is true and that is missing, so each removal came back a few seconds later as a NEW copy
+ * the host never sent - those were the "random" unsynced NPCs. Both map creators (mapLoadObjects call at
+ * +0xB6530, mapCheckConditionPIDList call at +0xB6FFC) go through stCreateEntity (game.dll import); for
+ * calls from those two sites the guest now skips actor types. The host's copies arrive over the network. */
+typedef void (__cdecl *fn_mapcreate)(int sm, BYTE *buf);
+typedef long (__cdecl *fn_buftype2)(BYTE *);
+static fn_mapcreate o_mapcreate; static fn_buftype2 g_buftype2; static BYTE *g_map_ret1, *g_map_ret2; static int *g_mapmode;
+static int g_map_skipped, g_map_skip_logs; static DWORD g_map_skip_type[24]; static int g_map_skip_n[24], g_map_skip_types;
+static void __cdecl my_mapcreate(int sm, BYTE *buf)
+{
+    BYTE *ra = (BYTE *)_ReturnAddress();
+    if (g_mapmode && *g_mapmode == 4 && (ra == g_map_ret1 || ra == g_map_ret2) && buf && g_buftype2) {
+        DWORD t = (DWORD)g_buftype2(buf); int k;
+        if (dedupe_type(t)) {
+            g_map_skipped++;
+            for (k = 0; k < g_map_skip_types; k++) if (g_map_skip_type[k] == t) break;
+            if (k == g_map_skip_types && k < 24) { g_map_skip_type[k] = t; g_map_skip_n[k] = 0; g_map_skip_types++; }
+            if (k < 24) g_map_skip_n[k]++;
+            if (g_map_skip_logs < 8 && (g_map_skipped == 1 || g_map_skipped % 50 == 0)) {
+                char line[400], nm[5]; int o = 0; g_map_skip_logs++;
+                for (k = 0; k < g_map_skip_types && o < 360; k++) { tname(g_map_skip_type[k], nm); o += _snprintf(line + o, sizeof line - o - 1, " %s:%d", nm, g_map_skip_n[k]); }
+                line[o] = 0;
+                logf("guest: skipped %d actors from our own map data (%s) - the host's copies are used:%s",
+                     g_map_skipped, ra == g_map_ret1 ? "map load" : "condition respawn", line);
+            }
+            return;
+        }
+    }
+    o_mapcreate(sm, buf);
+}
+static void hook_map_npcs(HMODULE game)
+{
+    BYTE *g = (BYTE *)game; void **slot = find_iat(game, "vital.dll", "?stCreateEntity@@YAXHPAE@Z");
+    g_buftype2 = (fn_buftype2)GetProcAddress(GetModuleHandleA("vital.dll"), "?pwGetBufferType@@YAJPAE@Z");
+    g_mapmode = (int *)GetProcAddress(GetModuleHandleA("vital.dll"), "?stMode@@3HA");
+    if (!slot || !g_buftype2 || !g_mapmode || g[0xB6530] != 0xFF || g[0xB6531] != 0x15 || g[0xB6FFC] != 0xFF || g[0xB6FFD] != 0x15 ||
+        *(void ***)(g + 0xB6532) != slot || *(void ***)(g + 0xB6FFE) != slot) { logf("guest: map actor filter NOT installed (bytes differ)"); return; }
+    g_map_ret1 = g + 0xB6536; g_map_ret2 = g + 0xB7002;
+    o_mapcreate = (fn_mapcreate)patch_iat(slot, (void *)my_mapcreate);
+    logf("guest: map actor filter on (our own map NPCs/animals/bodies are not created; the host's are shown)");
+}
 
 /* guest, every 2 s once in-game: remove our own networked copies of NPCs/animals/bodies/vehicles when the host
  * sends that type too (so we only see the host's ones, which the host moves and runs) */
@@ -1388,11 +1448,17 @@ static BYTE *g_parse_rel, *g_shotobj, *g_vehuse_tramp;
 static int g_respawn_on = 1;
 #define T_DCAM 0x6463616D
 
+static BYTE *local_player(void);
 static int __cdecl my_gpr(void *pkt, int msg, int from)
 {
-    static int cnt[4]; int r, k = msg == 0x73 ? 0 : msg == 0x83 ? 1 : msg == 0x99 ? 2 : msg == 0x9E ? 3 : -1;
-    BYTE *fn = g_parse_rel;
+    static int cnt[6]; int r, k = msg == 0x73 ? 0 : msg == 0x83 ? 1 : msg == 0x99 ? 2 : msg == 0x9E ? 3 : msg == 0x78 ? 4 : msg == 0x79 ? 5 : -1;
+    BYTE *fn = g_parse_rel, *me = NULL; int own = 0;
     if (k >= 0 && cnt[k]++ < 15) logf("net in: game message 0x%X (arg %d)", msg, from);
+    /* 0.16 guest: 0x79 = "the host gave you this item"; DoInventoryAdd only runs if our player's owner
+     * field (+0x1A4) is 0 (a local player). Make sure it is for the call. */
+    if (msg == 0x79 && *V.mode == 4 && (me = local_player()) != NULL && !IsBadWritePtr(me + 0x1A4, 4)) {
+        own = *(int *)(me + 0x1A4); *(int *)(me + 0x1A4) = 0;
+    }
     __asm {
         mov eax, msg
         push from
@@ -1401,6 +1467,7 @@ static int __cdecl my_gpr(void *pkt, int msg, int from)
         add esp, 8
         mov r, eax
     }
+    if (me) { *(int *)(me + 0x1A4) = own; if (cnt[5] < 15) logf("guest: host gave us an item (our player's owner field was %d)", own); }
     return r;
 }
 
@@ -1895,6 +1962,9 @@ static void rank_guest_rx(BYTE *g, struct ext_ranks *r)
 }
 
 /* called from both side-channel receive loops for kinds >= 4 */
+static void inv_host_rx(BYTE *b, int n);
+static void inv_guest_rx(BYTE *b, int n);
+static void host_have_rx(BYTE *b, int n);
 static void ext_recv(int host, BYTE *b, int n)
 {
     struct ext_hdr *h = (struct ext_hdr *)b; BYTE *g = (BYTE *)GetModuleHandleA("game.dll");
@@ -1904,6 +1974,13 @@ static void ext_recv(int host, BYTE *b, int n)
     else if (h->kind == K_TP && n >= (int)sizeof(struct ext_tp)) {
         struct ext_tp *t = (struct ext_tp *)b;
         if (t->pid == -1 || t->pid == V.clfocus(10)) { aprint("teleport requested by the other machine"); local_teleport(t->pos); }
+    } else if (h->kind == 8 || h->kind == 13) { if (host) inv_host_rx(b, n);
+    } else if (h->kind == 9 || h->kind == 14) { if (!host) inv_guest_rx(b, n);
+    } else if (h->kind == 11) { if (host) host_have_rx(b, n);
+    } else if (h->kind == 12) { if (!host) dead_guest_rx(b, n);
+    } else if (h->kind == 15) { if (host) host_hold_rx(b, n);
+    } else if (h->kind == 16) { if (!host) guest_apos_rx(b, n);
+    } else if (h->kind == 17) { if (host) host_sleep_rx(b, n);
     } else if (h->kind == K_CMD && n >= (int)sizeof(struct ext_cmd)) {
         struct ext_cmd *c = (struct ext_cmd *)b; c->text[sizeof c->text - 1] = 0;
         if (!strcmp(c->text, "profile save") && g_prof_on) profile_save("host saved the game");
@@ -2099,28 +2176,1063 @@ static void tick_015(BYTE *g, int host, int ready)
  * charges money, loads the destination and moves the player. That is a single-player routine, so the
  * guest runs it with stMode 1 for the call (like guest-local vehicle use). */
 static BYTE *g_sm_exit; static fn_v15 g_opentaxi; static BYTE *g_taxi_fn;
-static void __cdecl guest_use_nosv(int pid)
+
+/* ==== 0.16 guest: talk, loot, pick up on the HOST's objects ===============================================
+ * t_player::StateManual's action switch (vcall +0x7C of the object): 1/12 take (SidActionTake), 2 search a
+ * body (qfmLock + msgShowInventory(7, pid)), 3 talk (dlgStart(sid, pid, 0)), 5/6/8 vehicle, 15 taxi.
+ *  - TAKE: SidActionTake already speaks the engine's own multiplayer protocol: in stMode 4 it sends msg 0x78
+ *    (player, object) to the host; the host's ParseReliable checks the object, removes it and answers 0x79
+ *    (sid) to that machine, whose ParseReliable then runs DoInventoryAdd(sid) on its player.
+ *  - TALK: dlgStart / dlgNewFrame / tradeStart only run in stMode 1 or 3 and dlgNewFrame sits in the campaign
+ *    block the guest skips. The guest runs them with stMode 1 for the call; both null-check sv_ent[npc], so the
+ *    host's NPC needs no sv entry. Dialog effects (quest flags, money, trade) happen on the guest only.
+ *  - BODIES: an inventory lives on the machine that runs the object (vital stInventory*, keyed by pid). The
+ *    guest asks the host for the body's items (side channel kind 8), the host answers with the list (9), the
+ *    guest rebuilds that inventory locally and opens the normal search screen. Whatever the guest takes out
+ *    (or puts in) goes back as the new list (10), and the host adds/removes the difference on its body.
+ *  - VEHICLES of the host: NOT done. The host's msgVehicleUse (msg 0x99) needs sv_ent[player]; the guest's
+ *    player is not a server entity on the host, and in that case it calls EN_RemoveFromScene on the VEHICLE. */
+static int g_interact_on, g_trace_pid, g_pick_tried, g_nactfn;
+static void pick_init(void);
+static int has_action_fn(BYTE *e);
+static void proxy_on(int pid);
+static void __cdecl proxy_off(void);
+static int patch_call_keep(BYTE *at, void *to, void **orig);
+#define K_INVREQ  8
+#define K_INVDATA 9
+#define K_INVSET  10
+#define INV_MAX   200
+#pragma pack(push, 1)
+struct ext_inv { struct ext_hdr h; int pid; float maxw; int n; short it[INV_MAX][2]; };
+#pragma pack(pop)
+typedef void (__fastcall *fn_take)(void *self, void *edx, int pid, int sid);
+typedef int (__cdecl *fn_dlgstart)(int sid, int pid, int z);
+typedef void (__cdecl *fn_showinv)(int kind, int pid);
+typedef void (__cdecl *fn_invdel)(short pid);
+typedef void (__cdecl *fn_invcreate)(short pid, float maxw);
+typedef float (__cdecl *fn_invmaxw)(short pid);
+typedef void (__cdecl *fn_invraw)(short pid, short sid, unsigned short cnt, int flag);
+typedef int (__cdecl *fn_invlockidx)(short pid);
+static fn_take g_sidtake; static fn_dlgstart g_dlgstart; static fn_v15 g_dlgframe; static int *g_dlg_active;
+static fn_showinv g_showinv; static fn_invdel g_invdel; static fn_invcreate g_invcreate; static fn_invmaxw g_invmaxw;
+static fn_invraw g_invraw, g_invrem; static fn_invlockidx g_invlockidx; static BYTE *g_qfmlock, *g_infocus_fn; static short *g_hl_pid;
+static fn_v15 o_gcnf;
+
+/* items of an inventory, one entry per sid (slots added up); returns the count */
+static int inv_read(int pid, short (*out)[2], int max)
 {
-    BYTE *e; int code; static int logs; char nm[5];
+    int i, k, n = 0;
+    if (!g_invitem) return 0;
+    for (i = 0; i <= 0x190; i++) {
+        short sid = 0, cnt = 0; g_invitem((short)pid, (short)i, &sid, &cnt);
+        if (sid <= 0 || cnt <= 0) continue;
+        for (k = 0; k < n; k++) if (out[k][0] == sid) { out[k][1] = (short)(out[k][1] + cnt); break; }
+        if (k == n && n < max) { out[n][0] = sid; out[n][1] = cnt; n++; }
+    }
+    return n;
+}
+static int inv_count_of(short (*l)[2], int n, short sid) { int k; for (k = 0; k < n; k++) if (l[k][0] == sid) return l[k][1]; return 0; }
+static int inv_same(short (*a)[2], int na, short (*b)[2], int nb)
+{
+    int k; if (na != nb) return 0;
+    for (k = 0; k < na; k++) if (inv_count_of(b, nb, a[k][0]) != a[k][1]) return 0;
+    return 1;
+}
+
+/* ---- 0.16.6: the game's inventory command queue, and who has a body open ----
+ * vital stInventoryAdd/Remove/Move/Lock queue a command (list at the "mov ecx, list" in stInventoryAdd, node:
+ * +0 next, +8 command; command: +0 kind, +6 pid, +0x14 time limit) and svInventoryNewCommand runs them. A
+ * lock (kind 1) waits up to 20 s for the owning machine's answer and holds back every later command for that
+ * pid. Looking at a body (qfmPoint) locks it. On the guest nobody ever answers a lock of a host body, so the
+ * guest's own changes and our updates of that body landed up to 20 s late - 0.16.5 then read the body too
+ * early and sent the late changes again as new ones (the endless duplicates). Now the guest drops those
+ * waits at once, and nothing is read or sent while commands for the body are still queued.
+ * qfmLock keeps the two locked pids at game +0x7F5828 / +0x7F582C (player and body, either order). */
+static BYTE **g_invq; static fn_v15 g_invnewcmd; static short *g_q5828, *g_q582c;
+static int g_guest_hold, g_host_hold; static DWORD g_guest_hold_t;
+static int inv_pending(int pid)
+{
+    BYTE *n; int k = 0;
+    if (!g_invq || IsBadReadPtr(g_invq, 4)) return 0;
+    for (n = *g_invq; n && k < 4000; k++) {
+        BYTE *c;
+        if (IsBadReadPtr(n, 12)) break;
+        c = *(BYTE **)(n + 8);
+        if (c && !IsBadReadPtr(c, 0x18) && *(short *)(c + 6) == (short)pid) return 1;
+        n = *(BYTE **)n;
+    }
+    return 0;
+}
+static void inv_unstall(void)
+{
+    BYTE *n, *me = local_player(); int k = 0, cnt = 0, mp = me ? *(short *)(me + 0x14) : 0; static int logs;
+    if (!g_invq || !g_invnewcmd || !g_cl_ent || IsBadReadPtr(g_invq, 4)) return;
+    for (n = *g_invq; n && k < 4000; k++) {
+        BYTE *c; int p;
+        if (IsBadReadPtr(n, 12)) break;
+        c = *(BYTE **)(n + 8);
+        if (c && !IsBadWritePtr(c, 0x18) && *(int *)c == 1) {
+            p = *(short *)(c + 6);
+            if (p > 0 && p < 4096 && p != mp && g_cl_ent[p] && (!V.sv_ent[p] || V.sv_ent[p] == g_cl_ent[p]) && *(float *)(c + 0x14) > -1e29f) {
+                *(float *)(c + 0x14) = -1e30f; cnt++;
+                if (logs < 20) { logs++; logf("guest: dropped the game's 20 s lock wait on the host's object %d (nobody answers it here)", p); }
+            }
+        }
+        n = *(BYTE **)n;
+    }
+    if (cnt) g_invnewcmd();
+}
+/* the body this machine has open (quick menu or search screen), 0 = none */
+static int held_body(void)
+{
+    BYTE *me = local_player(); int mp = me ? *(short *)(me + 0x14) : -1, a, b;
+    if (!g_q5828 || !g_q582c) return 0;
+    a = *g_q5828; b = *g_q582c;
+    if (a > 0 && a != mp) return a;
+    if (b > 0 && b != mp) return b;
+    return 0;
+}
+/* 0.16.7: a body is busy on the host while its screen has it (qfm), while it is still locked (LockMID: closing
+ * releases the lock a moment later, and what is added meanwhile is lost when the lock copy is written back -
+ * 0.16.6 "put 1 ... 0 now"), or while the game still has commands queued for it */
+typedef int (__cdecl *fn_lockmid)(short pid);
+static fn_lockmid g_lockmid; static int g_busy_mid;
+static int host_holds(int pid)
+{
+    if (*V.mode != 3 || pid <= 0) return 0;
+    if (held_body() == pid) return 1;
+    if (g_lockmid && (g_busy_mid = g_lockmid((short)pid)) != 0) return 2;
+    if (inv_pending(pid)) return 3;
+    return 0;
+}
+
+/* ---- 0.16.5: the host owns every body's items ----
+ * 0.16 sent the guest's whole list and the host copied it: a list made before the host's own changes put
+ * taken items back (duplicates) or deleted items the host had put in, and while the guest's search screen
+ * was open (up to 3 min) the guest never saw the host's changes. Now:
+ *  - guest -> host K_INVDELTA (13): only what changed (sid, +count / -count), numbered; resent until acked.
+ *  - host applies each numbered change once, takes only what is really there, and answers K_INVACK (14)
+ *    with what it could NOT give; the guest removes that from its own player (it was already gone).
+ *  - host -> guest K_INVDATA (9): the full list, sent whenever a body a guest looks at changes (live), and
+ *    the guest brings its copy in line with it item by item (also while the search screen is open). */
+#define K_INVDELTA 13
+#define K_INVACK   14
+struct inv_watch { int pid; DWORD t, lastseq, locked_since; int n, acklen; short it[INV_MAX][2]; struct ext_inv ack; };
+typedef short (__cdecl *fn_invfetch)(short pid);
+static fn_invfetch g_invfetch; static BYTE *g_lockmid_tab;
+static struct inv_watch g_iw[8];
+static void inv_host_send(int pid, short (*it)[2], int n)
+{
+    struct ext_inv r;
+    memset(&r, 0, sizeof r); r.h.magic = SYNC_MAGIC; r.h.kind = K_INVDATA; r.h.seq = GetTickCount(); r.pid = pid;
+    r.maxw = g_invmaxw ? g_invmaxw((short)pid) : 1000.0f;
+    r.n = n; memcpy(r.it, it, n * sizeof r.it[0]);
+    sync_send(1, &r, (int)((BYTE *)&r.it[n] - (BYTE *)&r));
+}
+static struct inv_watch *inv_watch_get(int pid)
+{
+    int i, old = 0; DWORD now = GetTickCount();
+    for (i = 0; i < 8; i++) if (g_iw[i].pid == pid) { g_iw[i].t = now; return &g_iw[i]; }
+    for (i = 0; i < 8; i++) if (!g_iw[i].pid) { old = i; break; } else if (now - g_iw[i].t > now - g_iw[old].t) old = i;
+    memset(&g_iw[old], 0, sizeof g_iw[old]); g_iw[old].pid = pid; g_iw[old].t = now; g_iw[old].n = -1;
+    return &g_iw[old];
+}
+static void inv_host_rx(BYTE *b, int n)
+{
+    struct ext_inv *m = (struct ext_inv *)b; static int logs; struct inv_watch *w;
+    if (n < (int)((BYTE *)&m->it - b) || m->pid <= 0 || m->pid >= 4096 || !V.sv_ent[m->pid]) return;
+    w = inv_watch_get(m->pid);
+    if (m->h.kind == K_INVREQ) {
+        if (host_holds(m->pid)) return;           /* 0.16.6: locked by the host's screen; pushed when closed */
+        w->n = inv_read(m->pid, w->it, INV_MAX);
+        inv_host_send(m->pid, w->it, w->n);
+        if (logs++ < 30) logf("host: guest asked for the items of %d -> %d kinds sent", m->pid, w->n);
+    } else if (m->h.kind == K_INVDELTA && g_invrem && (g_invraw || g_invadd)) {
+        short have[INV_MAX][2]; int nh, k, nn = m->n, ns = 0, got = 0, put = 0, why;
+        if (nn < 0 || nn > INV_MAX || n < (int)((BYTE *)&m->it[nn] - b)) return;
+        if (w->acklen && m->h.seq <= w->lastseq) { if (m->h.seq == w->lastseq) sync_send(1, &w->ack, w->acklen); return; }   /* a resend */
+        if ((why = host_holds(m->pid)) != 0) {    /* 0.16.6: the host's own screen has it locked; apply after */
+            struct ext_inv bz; static int blogs; static DWORD since; static int since_pid;
+            memset(&bz, 0, sizeof bz); bz.h.magic = SYNC_MAGIC; bz.h.kind = K_INVACK; bz.h.seq = m->h.seq; bz.pid = m->pid; bz.n = -1;
+            sync_send(1, &bz, (int)((BYTE *)&bz.it - (BYTE *)&bz));
+            if (since_pid != m->pid || !since) { since_pid = m->pid; since = GetTickCount(); }
+            if (blogs++ < 40) logf("host: guest's change #%lu on body %d waits - %s", m->h.seq, m->pid,
+                                   why == 1 ? "the host has that body open" : why == 2 ? "the body is still locked" : "the game is still busy with it");
+            if (why == 2 && GetTickCount() - since > 8000 && blogs < 60) { blogs++; logf("host: body %d has been locked for %lu s (lock owner %d)", m->pid, (GetTickCount() - since) / 1000, g_busy_mid); }
+            return;
+        }
+        nh = inv_read(m->pid, have, INV_MAX);
+        memset(&w->ack, 0, sizeof w->ack); w->ack.h.magic = SYNC_MAGIC; w->ack.h.kind = K_INVACK; w->ack.h.seq = m->h.seq; w->ack.pid = m->pid;
+        for (k = 0; k < nn; k++) {
+            short sid = m->it[k][0]; int d = m->it[k][1], h = inv_count_of(have, nh, sid);
+            if (sid <= 0 || !d) continue;
+            if (d < 0) {
+                int take = -d <= h ? -d : h;
+                if (take > 0) { g_invrem((short)m->pid, sid, (unsigned short)take, 0); got += take; }
+                if (take < -d && ns < INV_MAX) { w->ack.it[ns][0] = sid; w->ack.it[ns][1] = (short)(-d - take); ns++; }
+            } else {
+                if (g_invraw) g_invraw((short)m->pid, sid, (unsigned short)d, 0); else g_invadd((short)m->pid, sid, (unsigned short)d, 0);
+                put += d;
+            }
+        }
+        w->ack.n = ns; w->lastseq = m->h.seq; w->acklen = (int)((BYTE *)&w->ack.it[ns] - (BYTE *)&w->ack);
+        sync_send(1, &w->ack, w->acklen);
+        w->n = inv_read(m->pid, w->it, INV_MAX);
+        if (!inv_pending(m->pid)) for (k = 0; k < nn; k++) {
+            short sid = m->it[k][0]; int d = m->it[k][1];
+            if (sid > 0 && d > 0 && inv_count_of(w->it, w->n, sid) < inv_count_of(have, nh, sid) + d)
+                logf("host: WARNING item %d x%d put on body %d by the guest did not land (lock owner %d)", sid, d, m->pid, g_lockmid ? g_lockmid((short)m->pid) : -1);
+        }
+        inv_host_send(m->pid, w->it, w->n);
+        if (logs++ < 80) logf("host: guest took %d / put %d items on %d (%d kinds before, %d now)%s", got, put, m->pid, nh, w->n,
+                              ns ? " - some were already gone, the guest gives them back" : "");
+    }
+}
+/* host, every frame: push the items of bodies a guest looked at in the last 4 minutes when they change */
+static void inv_host_tick(void)
+{
+    static DWORD last; DWORD now = GetTickCount(); int i; short cur[INV_MAX][2];
+    if (now - last < 250) return;
+    last = now;
+    for (i = 0; i < 8; i++) {
+        struct inv_watch *w = &g_iw[i]; int nc;
+        if (!w->pid) continue;
+        if (now - w->t > 240000 || !V.sv_ent[w->pid]) { w->pid = 0; continue; }
+        if (host_holds(w->pid) == 2 && held_body() != w->pid && !inv_pending(w->pid) && g_invfetch && g_lockmid_tab) {
+            /* 0.16.7: locked with nobody using it - after 10 s release it, or every change would wait forever */
+            if (!w->locked_since) w->locked_since = now;
+            else if (now - w->locked_since > 10000) {
+                short ix = g_invfetch((short)w->pid);
+                if (ix > 0) {
+                    short *mid = (short *)(g_lockmid_tab + ix * 0x64C);
+                    logf("host: body %d stayed locked by machine %d for 10 s with nobody using it - released", w->pid, *mid);
+                    *mid = 0;
+                }
+                w->locked_since = 0;
+            }
+        } else w->locked_since = 0;
+        if (host_holds(w->pid)) continue;          /* 0.16.6: its contents are in the host's open screen */
+        nc = inv_read(w->pid, cur, INV_MAX);
+        if (w->n >= 0 && inv_same(cur, nc, w->it, w->n)) continue;
+        memcpy(w->it, cur, nc * sizeof cur[0]); w->n = nc;
+        inv_host_send(w->pid, cur, nc);
+    }
+}
+
+/* ---- guest side ---- */
+static int g_loot_pid, g_loot_open, g_loot_nbase, g_loot_have;
+static DWORD g_loot_req_t, g_loot_until, g_loot_show_t, g_dseq, g_pend_seq, g_pend_t; static int g_pend_len, g_pend_tries;
+static short g_loot_base[INV_MAX][2];      /* what the host last said / we last sent, for g_loot_pid */
+static int g_loot_settle, g_loot_rereq, g_pend_busy;
+static struct ext_inv g_pend;
+static int action_of(BYTE *e)
+{
+    /* 0.16.2: the guest's copies of host objects may not carry the "usable" flag (+0x38 & 0x8000000) */
+    if (!e || IsBadReadPtr(e, 0x940)) return -1;
+    if (!g_pick_tried) pick_init();
+    if (g_nactfn && !has_action_fn(e)) return -1;
+    return (BYTE)((int (__fastcall *)(void *, void *))(*(void ***)e)[0x7C / 4])(e, NULL);
+}
+/* send the guest's changes on g_loot_pid (now vs base) as one numbered change */
+static void loot_flush(void)
+{
+    short cur[INV_MAX][2]; int nc, k, nd = 0; static int logs;
+    if (!g_loot_pid || !g_loot_have || g_pend_seq || g_loot_settle || !g_cl_ent[g_loot_pid] || inv_pending(g_loot_pid)) return;
+    nc = inv_read(g_loot_pid, cur, INV_MAX);
+    if (inv_same(cur, nc, g_loot_base, g_loot_nbase)) return;
+    memset(&g_pend, 0, sizeof g_pend); g_pend.h.magic = SYNC_MAGIC; g_pend.h.kind = K_INVDELTA; g_pend.pid = g_loot_pid;
+    if (!g_dseq) g_dseq = GetTickCount();
+    g_pend.h.seq = ++g_dseq;
+    for (k = 0; k < g_loot_nbase && nd < INV_MAX; k++) {
+        int d = inv_count_of(cur, nc, g_loot_base[k][0]) - g_loot_base[k][1];
+        if (d) { g_pend.it[nd][0] = g_loot_base[k][0]; g_pend.it[nd][1] = (short)d; nd++; }
+    }
+    for (k = 0; k < nc && nd < INV_MAX; k++)
+        if (!inv_count_of(g_loot_base, g_loot_nbase, cur[k][0])) { g_pend.it[nd][0] = cur[k][0]; g_pend.it[nd][1] = cur[k][1]; nd++; }
+    g_pend.n = nd; g_pend_len = (int)((BYTE *)&g_pend.it[nd] - (BYTE *)&g_pend);
+    memcpy(g_loot_base, cur, nc * sizeof cur[0]); g_loot_nbase = nc;
+    g_pend_seq = g_pend.h.seq; g_pend_t = GetTickCount(); g_pend_tries = 1;
+    sync_send(0, &g_pend, g_pend_len);
+    g_loot_until = GetTickCount() + 180000;
+    if (logs++ < 60) logf("guest: changed %d kinds of items on the host's body %d, sent to the host (change #%lu)", nd, g_loot_pid, g_pend_seq);
+}
+static void loot_request(int pid, int open)
+{
+    struct ext_inv q; DWORD now = GetTickCount();
+    if (pid != g_loot_pid) {
+        loot_flush();
+        g_loot_pid = pid; g_loot_have = 0; g_loot_open = 0; g_loot_req_t = 0; g_loot_nbase = 0; g_loot_settle = 0; g_loot_rereq = 0;
+    }
+    if (open) g_loot_open = 1;
+    if (now - g_loot_req_t < 700) return;
+    g_loot_req_t = now;
+    memset(&q, 0, sizeof q); q.h.magic = SYNC_MAGIC; q.h.kind = K_INVREQ; q.h.seq = now; q.pid = pid;
+    sync_send(0, &q, (int)((BYTE *)&q.it - (BYTE *)&q));
+}
+static void qfm_lock(int me, int target)
+{
+    BYTE *f = g_qfmlock;
+    __asm {
+        push esi
+        mov eax, me
+        mov esi, target
+        call f
+        pop esi
+    }
+}
+static void loot_show(void)
+{
+    BYTE *me = local_player(), *c; int pid = g_loot_pid, own = 0;
+    if (!me || !g_qfmlock || !g_showinv || pid <= 0) return;
+    c = (BYTE *)g_cl_ent[pid];
+    if (!c || IsBadWritePtr(c, 0x1A8)) return;
+    proxy_on(pid);
+    own = *(int *)(c + 0x1A4); *(int *)(c + 0x1A4) = 0;     /* lock it for THIS machine's own screen */
+    qfm_lock(*(short *)(me + 0x14), pid);
+    g_showinv(7, pid);
+    *(int *)(c + 0x1A4) = own;
+    proxy_off();
+    g_loot_open = 2; g_loot_until = GetTickCount() + 180000; g_loot_show_t = GetTickCount();
+    logf("guest: searching the host's body %d (%d kinds of items, lock index %d)", pid, g_loot_nbase, g_invlockidx ? g_invlockidx((short)pid) : -1);
+}
+static void inv_guest_rx(BYTE *b, int n)
+{
+    struct ext_inv *m = (struct ext_inv *)b; int k, nn = m->n, first; static int logs, alogs;
+    short cur[INV_MAX][2]; int nc;
+    if (n >= (int)((BYTE *)&m->it - b) && m->h.kind == K_INVACK && nn == -1) {   /* host: body busy, keep trying */
+        if (g_pend_seq && m->h.seq == g_pend_seq) { if (!g_pend_busy) logf("guest: the host has body %d open, our change #%lu waits", m->pid, g_pend_seq); g_pend_busy = 1; g_pend_tries = 0; }
+        return;
+    }
+    if (n < (int)((BYTE *)&m->it - b) || nn < 0 || nn > INV_MAX || n < (int)((BYTE *)&m->it[nn] - b)) return;
+    if (m->h.kind == K_INVACK) {
+        BYTE *me = local_player(); int mp = me ? *(short *)(me + 0x14) : 0, back = 0;
+        if (!g_pend_seq || m->h.seq != g_pend_seq) return;
+        g_pend_seq = 0; g_pend_busy = 0;
+        for (k = 0; k < nn && mp > 0 && g_invrem; k++) {
+            int have = g_invcount ? g_invcount((short)mp, m->it[k][0]) : m->it[k][1], r = m->it[k][1] < have ? m->it[k][1] : have;
+            if (r > 0) { g_invrem((short)mp, m->it[k][0], (unsigned short)r, 0); back += r; }
+        }
+        if (nn && alogs++ < 40) logf("guest: %d items were already gone from the host's body %d - removed them from our player again", back, m->pid);
+        if (m->pid == g_loot_pid) { g_loot_req_t = 0; loot_request(m->pid, 0); }   /* the list may have come before this answer */
+        return;
+    }
+    if (m->pid != g_loot_pid || !g_invraw) return;
+    if (g_pend_seq) return;                            /* our own change is on its way; the host answers it */
+    if (g_loot_settle || inv_pending(m->pid)) { g_loot_rereq = 1; return; }   /* 0.16.6: the game is still working on it */
+    nc = inv_read(m->pid, cur, INV_MAX);
+    if (g_loot_have && !inv_same(cur, nc, g_loot_base, g_loot_nbase)) return;   /* unsent change of ours: it goes first */
+    first = !g_loot_have;
+    if (first && g_loot_open != 2) {                   /* first time: build our copy from scratch */
+        if (g_invdel) g_invdel((short)m->pid);
+        if (g_invcreate) g_invcreate((short)m->pid, m->maxw > 0 ? m->maxw : 1000.0f);
+        for (k = 0; k < nn; k++) if (m->it[k][0] > 0 && m->it[k][1] > 0) g_invraw((short)m->pid, m->it[k][0], (unsigned short)m->it[k][1], 0);
+    } else {                                           /* bring our copy in line, item by item */
+        for (k = 0; k < nc; k++) {
+            int h = inv_count_of(m->it, nn, cur[k][0]);
+            if (h < cur[k][1] && g_invrem) g_invrem((short)m->pid, cur[k][0], (unsigned short)(cur[k][1] - h), 0);
+        }
+        for (k = 0; k < nn; k++) {
+            int c = inv_count_of(cur, nc, m->it[k][0]);
+            if (m->it[k][0] > 0 && m->it[k][1] > c) g_invraw((short)m->pid, m->it[k][0], (unsigned short)(m->it[k][1] - c), 0);
+        }
+    }
+    if (inv_pending(m->pid)) { g_loot_settle = 1; g_loot_nbase = nn; memcpy(g_loot_base, m->it, nn * sizeof m->it[0]); }   /* read it once it landed */
+    else g_loot_nbase = inv_read(m->pid, g_loot_base, INV_MAX);   /* what really landed here, not what was asked */
+    if (first) { if (logs++ < 30) logf("guest: got the items of the host's body %d (%d kinds)", m->pid, g_loot_nbase); }
+    else if (!inv_same(cur, nc, g_loot_base, g_loot_nbase) && logs++ < 80)
+        logf("guest: the host's body %d changed over there (%d -> %d kinds), updated here", m->pid, nc, g_loot_nbase);
+    g_loot_have = 1;
+    if (g_loot_open == 1 && !g_loot_settle) loot_show();
+}
+/* guest, every frame: send our changes, resend an unanswered one, keep the host watching this body */
+static void loot_tick(void)
+{
+    static DWORD last; DWORD now = GetTickCount();
+    if (g_pend_seq && now - g_pend_t > 700) {
+        if (g_pend_tries++ < 15) { g_pend_t = now; sync_send(0, &g_pend, g_pend_len); }
+        else { logf("guest: the host never answered change #%lu on body %d", g_pend_seq, g_pend.pid); g_pend_seq = 0; }
+    }
+    if (!g_loot_pid || now - last < 200) return;
+    last = now;
+    if (!g_cl_ent[g_loot_pid]) { g_loot_pid = 0; g_loot_open = 0; g_loot_have = 0; return; }   /* the body is gone */
+    if (!g_loot_have) return;
+    if (g_loot_show_t && now - g_loot_show_t > 1500) {
+        static int logs; g_loot_show_t = 0;
+        if (logs++ < 10) logf("guest: body %d search screen: lock index %d, %d kinds of items here", g_loot_pid, g_invlockidx ? g_invlockidx((short)g_loot_pid) : -1, g_loot_nbase);
+    }
+    if (g_loot_settle && !inv_pending(g_loot_pid)) {
+        g_loot_nbase = inv_read(g_loot_pid, g_loot_base, INV_MAX); g_loot_settle = 0;
+        if (g_loot_open == 1) loot_show();
+    }
+    if (g_loot_rereq && !g_loot_settle && !g_pend_seq && !inv_pending(g_loot_pid)) { g_loot_rereq = 0; g_loot_req_t = 0; loot_request(g_loot_pid, 0); }
+    loot_flush();
+    if (g_loot_open == 2 && now - g_loot_req_t > 20000) loot_request(g_loot_pid, 0);   /* keeps the host pushing */
+    if (g_loot_open == 2 && now > g_loot_until) g_loot_open = 0;
+}
+
+static void guest_talk(int pid, int sid)
+{
+    int m = *V.mode, r;
+    if (!g_dlgstart) return;
+    *V.mode = 1; r = g_dlgstart(sid, pid, 0); *V.mode = m;
+    logf("guest: talking to the host's NPC %d (sid %d): %s", pid, sid, r ? "dialog started" : "the game refused (busy / no dialog)");
+}
+
+static int qfm_blocked(int pid);
+static void __cdecl guest_use_nosv(int pid, BYTE *pl)
+{
+    BYTE *e; int code, sid; static int logs, last_pid; static DWORD last_t; char nm[5]; DWORD now = GetTickCount();
     if (*V.mode != 4 || pid <= 0 || pid >= 4096) return;
     e = (BYTE *)g_cl_ent[pid];
-    if (!e || IsBadReadPtr(e, 0x40) || !(*(DWORD *)(e + 0x38) & 0x8000000)) return;
-    code = (BYTE)((int (__fastcall *)(void *, void *))(*(void ***)e)[0x7C / 4])(e, NULL);
+    code = action_of(e);
+    if (code < 0) { if (logs++ < 40) logf("guest: use on host pid %d - no object", pid); return; }
+    if (*(DWORD *)(e + 8) == 0x706C6179) return;     /* not the other player */
+    if (pid == last_pid && now - last_t < 1200) return;      /* one key press arrives on several frames */
+    last_pid = pid; last_t = now;
+    sid = *(int *)(e + 0x8EC);
     tname(*(DWORD *)(e + 8), nm);
-    if (logs++ < 30) logf("guest: use on host object %d (%s), action %d", pid, nm, code);
-    if (code == 15 && g_opentaxi) { logf("guest: taxi stand -> opening the taxi map here"); g_opentaxi(); }
+    if (logs++ < 40) logf("guest: use on host object %d (%s), action %d, sid %d", pid, nm, code, sid);
+    if (code == 15 && g_opentaxi && g_taxi_fn) { logf("guest: taxi stand -> opening the taxi map here"); g_opentaxi(); return; }
+    if (!g_interact_on) return;
+    if ((code == 1 || code == 12) && g_sidtake && pl) {
+        g_sidtake(pl, NULL, pid, sid);                       /* -> msg 0x78 to the host, item comes back as 0x79 */
+        logf("guest: asked the host for item %d (sid %d)", pid, sid);
+    } else if (code == 2) {
+        if (qfm_blocked(pid)) return;
+        if (g_loot_pid == pid && g_loot_have) { g_loot_open = 1; loot_show(); } else loot_request(pid, 1);
+    } else if (code == 3) guest_talk(pid, sid);
+    else if (code == 5 || code == 6 || code == 8) { if (logs < 60) logf("guest: the host's vehicle %d cannot be used by a guest yet", pid); }
 }
 static __declspec(naked) void sm_nosv_stub(void)
 {
     __asm {
         pushad
+        push ebp
         push eax
         call guest_use_nosv
-        add esp, 4
+        add esp, 8
         popad
         jmp dword ptr [g_sm_exit]
     }
 }
+
+/* SetInfocusPID (single call site +0x6A40A): my_trace may put the looked-at host object into sv_ent; clear it */
+/* 0.16.2 look-at picker for host objects. Single player finds bodies, items and NPCs with the PHYSICS trace
+ * (rigid body -> pid); the guest's copies of host objects have no rigid body in the guest's world (that is
+ * also why the guest walks through host cars), so nothing was ever found. Doors work because the guest has
+ * its own door. Here: the same camera ray SetTargetPID uses (clGetEntityViewParams -> MatrixForCamera(-a0,-a1,0)
+ * x (0,0,1)), tested against every host object whose vtable +0x7C is a real GetActionID, nearest hit within
+ * use range wins. */
+typedef int (__cdecl *fn_viewp)(int pid, float *pos, float *ang);
+typedef void (__cdecl *fn_matcam)(float *m, float a, float b, float c);
+static fn_viewp g_viewp; static fn_matcam g_matcam; static void *g_actfn[24];
+static void pick_init(void)
+{
+    static const char *gn[] = { "?GetActionID@t_bird@@UAEEXZ","?GetActionID@t_bomb@@UAEEXZ","?GetActionID@t_car@@UAEEXZ",
+        "?GetActionID@t_cow@@UAEEXZ","?GetActionID@t_creature@@UAEEXZ","?GetActionID@t_dog@@UAEEXZ","?GetActionID@t_fish@@UAEEXZ",
+        "?GetActionID@t_helicopter@@UAEEXZ","?GetActionID@t_jaguar@@UAEEXZ","?GetActionID@t_mhitman@@UAEEXZ","?GetActionID@t_npc@@UAEEXZ",
+        "?GetActionID@t_placeitem@@UAEEXZ","?GetActionID@t_plane@@UAEEXZ","?GetActionID@t_robot@@UAEEXZ","?GetActionID@t_snake@@UAEEXZ",
+        "?GetActionID@t_spaceswitcher@@UAEEXZ","?GetActionID@t_vulcan@@UAEEXZ","?GetActionID@t_walkunit@@UAEEXZ" };
+    HMODULE g = GetModuleHandleA("game.dll"), v = GetModuleHandleA("vital.dll"); int i; void *f;
+    g_pick_tried = 1;
+    for (i = 0; i < (int)(sizeof gn / sizeof *gn); i++) if ((f = (void *)GetProcAddress(g, gn[i])) != NULL) g_actfn[g_nactfn++] = f;
+    if ((f = (void *)GetProcAddress(v, "?GetActionID@t_model@@UAEEXZ")) != NULL) g_actfn[g_nactfn++] = f;
+    if ((f = (void *)GetProcAddress(v, "?GetActionID@t_animdoor@@UAEEXZ")) != NULL) g_actfn[g_nactfn++] = f;
+    g_viewp = (fn_viewp)GetProcAddress(v, "clGetEntityViewParams");
+    if (!g_viewp) g_viewp = (fn_viewp)GetProcAddress(v, "?clGetEntityViewParams@@YAHHQAM0@Z");
+    g_matcam = (fn_matcam)GetProcAddress(v, "?MatrixForCamera@@YAXQAY03MMMM@Z");
+    logf("guest: look-at picker %s (%d action functions, view %p, camera %p)", g_viewp && g_matcam && g_nactfn ? "on" : "OFF",
+         g_nactfn, (void *)g_viewp, (void *)g_matcam);
+}
+static int has_action_fn(BYTE *e)
+{
+    void *f; int i;
+    if (IsBadReadPtr(e, 0x940) || IsBadReadPtr(*(void **)e, 0x80)) return 0;
+    f = (*(void ***)e)[0x7C / 4];
+    for (i = 0; i < g_nactfn; i++) if (g_actfn[i] == f) return 1;
+    return 0;
+}
+static int pick_host_object(BYTE *pl)
+{
+    /* 0.16.3: the view call goes through the player's vcall +0x44, which may write more than 3 floats (the game's
+     * own callers pass 6- and 8-float buffers); 0.16.2's 3-float buffers let it overwrite this function's stack */
+    float A[32], B[32], M[32], d[3], len, bestt = 1e9f; int p, best = 0, k;
+    static int on = -1;
+    if (on < 0) on = GetPrivateProfileIntA("coop", "client_lookat_picker", 1, g_ini);
+    if (!on || !*((BYTE *)GetModuleHandleA(NULL) + 0xDE3928)) return 0;      /* only once the world is loaded */
+    if (!g_pick_tried) pick_init();
+    if (!g_viewp || !g_matcam || !g_nactfn || !g_cl_ent || !g_cl_ent[*(short *)(pl + 0x14)]) return 0;
+    memset(A, 0, sizeof A); memset(B, 0, sizeof B); memset(M, 0, sizeof M);
+    g_viewp(*(short *)(pl + 0x14), A, B);
+    if (!(B[0] > -1000.0f && B[0] < 1000.0f && B[1] > -1000.0f && B[1] < 1000.0f) || !(A[0] > -1e7f && A[0] < 1e7f)) return 0;
+    g_matcam(M, -B[0], -B[1], 0.0f);
+    d[0] = M[2]; d[1] = M[6]; d[2] = M[10];
+    len = (float)sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (len < 0.01f) return 0;
+    for (k = 0; k < 3; k++) d[k] /= len;
+    for (p = 1; p <= 0xC00; p++) {
+        BYTE *c = (BYTE *)g_cl_ent[p]; DWORD t; float *o, h, r, best_perp = 1e9f; int s, a;
+        if (!c || V.sv_ent[p] || IsBadReadPtr(c, 0x40)) continue;
+        t = *(DWORD *)(c + 8);
+        if (t == 0x706C6179) continue;
+        o = (float *)(c + 0x20);
+        { float vx = o[0] - A[0], vy = o[1] - A[1], vz = o[2] - A[2]; if (vx * vx + vy * vy + vz * vz > 400.0f * 400.0f) continue; }
+        h = dedupe_type(t) ? 170.0f : 40.0f; r = dedupe_type(t) ? 40.0f : 45.0f;
+        for (s = 0; s < 3; s++) {          /* feet, middle, top of the object (y is up) */
+            float q[3], tt, pp; q[0] = o[0] - A[0]; q[1] = o[1] + h * s * 0.5f - A[1]; q[2] = o[2] - A[2];
+            tt = q[0] * d[0] + q[1] * d[1] + q[2] * d[2];
+            if (tt < 10.0f || tt > 260.0f) continue;
+            pp = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] - tt * tt;
+            if (pp < r * r && pp < best_perp) { best_perp = pp; if (tt < bestt) { if (!has_action_fn(c)) break; a = action_of(c);
+                if (a == 1 || a == 2 || a == 3 || a == 12) { bestt = tt; best = p; } break; } }
+        }
+    }
+    return best;
+}
+
+/* 0.16.2: SetInfocusPID drops a LIVING unit found by the bullet-ray trace (IsUnitInClass(pid,2) and state
+ * +0x938 != 0xA -> infocus 0); in single player living NPCs are found by the physics trace instead, but the
+ * guest's copies of host NPCs have no rigid body there. So a host NPC the ray found is kept in focus here. */
+static void __cdecl infocus_post(BYTE *pl)
+{
+    static int last, logs; int cur, t = g_trace_pid;
+    g_trace_pid = 0;
+    if (*V.mode == 4 && g_interact_on && pl && pl == local_player() && !IsBadWritePtr(pl + 0x1A138, 4)) {
+        cur = *(int *)(pl + 0x1A138);
+        if (cur == 0 && t > 0 && t < 4096 && g_cl_ent[t]) {
+            int a = action_of((BYTE *)g_cl_ent[t]);
+            if (a == 1 || a == 2 || a == 3 || a == 12) { *(int *)(pl + 0x1A138) = t; cur = t; }
+        }
+        if (cur == 0 && (t = pick_host_object(pl)) > 0) { *(int *)(pl + 0x1A138) = t; cur = t; }
+        if (cur != last) {
+            last = cur;
+            if (cur > 0 && cur < 4096 && logs < 60) {
+                BYTE *e = V.sv_ent[cur] ? (BYTE *)V.sv_ent[cur] : (BYTE *)g_cl_ent[cur]; char nm[5] = "-";
+                logs++;
+                if (e && !IsBadReadPtr(e, 0x940)) {
+                    tname(*(DWORD *)(e + 8), nm);
+                    logf("guest: looking at %d (%s%s) action %d, usable flag %d, state %d, sid %d",
+                         cur, nm, g_cl_ent[cur] == (void *)e ? ", host's" : ", ours", action_of(e),
+                         (*(DWORD *)(e + 0x38) & 0x8000000) ? 1 : 0, *(int *)(e + 0x938), *(int *)(e + 0x8EC));
+                }
+            }
+        }
+    }
+    proxy_off();
+}
+static __declspec(naked) void infocus_stub(void)
+{
+    __asm {
+        push ecx
+        call dword ptr [g_infocus_fn]
+        pop ecx
+        pushad
+        push ecx
+        call infocus_post
+        add esp, 4
+        popad
+        ret
+    }
+}
+/* gamecodeNewFrame (call +0x13EE8): the HUD prompt for the looked-at object, and the body prefetch */
+static void __cdecl my_gcnf(void)
+{
+    BYTE *me; int t = 0;
+    if (*V.mode != 4 || !g_interact_on) { o_gcnf(); return; }
+    me = local_player();
+    if (me && !IsBadReadPtr(me + 0x1A138, 4)) t = *(int *)(me + 0x1A138);
+    if (t > 0 && t < 4096 && !V.sv_ent[t] && g_cl_ent[t]) {
+        if (action_of((BYTE *)g_cl_ent[t]) == 2 && (t != g_loot_pid || (g_loot_open != 2 && GetTickCount() - g_loot_req_t > 5000))) loot_request(t, 0);
+        proxy_on(t);
+    }
+    if (g_hl_pid) proxy_on(*g_hl_pid);
+    o_gcnf();
+    proxy_off();
+}
+/* guest, every frame (world_sync_tick) */
+static void interact_tick(void)
+{
+    if (!g_interact_on) return;
+    if (g_dlg_active && *g_dlg_active && g_dlgframe) { int m = *V.mode; *V.mode = 1; g_dlgframe(); *V.mode = m; }
+    inv_unstall();
+    loot_tick();
+}
+static void install_016(BYTE *g, int host)
+{
+    HMODULE v = GetModuleHandleA("vital.dll"); DWORD old; int ok_fo = 0, ok_gc = 0, ok_tr = 0;
+    g_invmaxw = (fn_invmaxw)GetProcAddress(v, "stInventoryGetMaxWeight");
+    if (!g_invmaxw) g_invmaxw = (fn_invmaxw)GetProcAddress(v, "?stInventoryGetMaxWeight@@YAMF@Z");
+    g_invrem = (fn_invraw)GetProcAddress(v, "stInventoryRemove");
+    if (!g_invrem) g_invrem = (fn_invraw)GetProcAddress(v, "?stInventoryRemove@@YAXFFGH@Z");
+    g_invraw = (fn_invraw)GetProcAddress(v, "?stInventoryAddRaw@@YAXFFGH@Z");
+    if (host) { logf("0.16: host answers guests' body searches (remove %p, max weight %p)", (void *)g_invrem, (void *)g_invmaxw); return; }
+    g_interact_on = GetPrivateProfileIntA("coop", "client_interact", 1, g_ini);
+    if (!g_interact_on) { logf("0.16: guest interactions with host objects off (client_interact=0)"); return; }
+    g_sidtake = (fn_take)GetProcAddress((HMODULE)g, "?SidActionTake@t_player@@QAEXHH@Z");
+    g_dlgstart = (fn_dlgstart)GetProcAddress((HMODULE)g, "?dlgStart@@YAHHHH@Z");
+    g_showinv = (fn_showinv)GetProcAddress((HMODULE)g, "?msgShowInventory@@YAXHH@Z");
+    if (g[0xAA930] == 0xA1 && g[0xAA935] == 0x8B && g[0xAA936] == 0x00 && g[0xAA937] == 0x81) g_dlgframe = (fn_v15)(g + 0xAA930);
+    if (g[0xA957D] == 0x89 && g[0xA957E] == 0x2D && *(DWORD *)(g + 0xA957F) == (DWORD)(g + 0x7F56EC)) g_dlg_active = (int *)(g + 0x7F56EC);
+    if (g[0xC00A0] == 0x57 && g[0xC00A1] == 0x8B && g[0xC00A2] == 0x3D) g_qfmlock = g + 0xC00A0;
+    if (g[0xED9E] == 0x66 && g[0xED9F] == 0xA1) g_hl_pid = *(short **)(g + 0xEDA0);
+    g_invdel = (fn_invdel)GetProcAddress(v, "?stInventoryDelete@@YAXF@Z");
+    g_invcreate = (fn_invcreate)GetProcAddress(v, "?stInventoryCreate@@YAXFM@Z");
+    g_invraw = (fn_invraw)GetProcAddress(v, "?stInventoryAddRaw@@YAXFFGH@Z");
+    g_invlockidx = (fn_invlockidx)GetProcAddress(v, "?stInventoryGetLockIndex@@YAHF@Z");
+    /* tradeStart (+0xC9290): "cmp eax,1 / jne out" -> also trade when the guest's dialog asks for it */
+    if (!memcmp(g + 0xC929F, "\x83\xF8\x01\x75\x71", 5)) {
+        VirtualProtect(g + 0xC92A2, 2, PAGE_EXECUTE_READWRITE, &old); g[0xC92A2] = 0x90; g[0xC92A3] = 0x90; VirtualProtect(g + 0xC92A2, 2, old, &old);
+        ok_tr = 1;
+    }
+    if (patch_call_keep(g + 0x13EE8, (void *)my_gcnf, (void **)&o_gcnf)) ok_gc = 1;
+    g_infocus_fn = g + 0x6E0C0;
+    if (patch_call(g + 0x6A40A, g + 0x6E0C0, (void *)infocus_stub)) ok_fo = 1;
+    if (!ok_fo) { g_interact_on = 0; logf("0.16: SetInfocusPID call site differs - guest interactions OFF (would crash on bodies)"); return; }
+    logf("0.16: guest interactions on: prompt %d, take %p, talk %p/%p (active flag %p), trade %d, search body %p/%p/%p/%p",
+         ok_gc, (void *)g_sidtake, (void *)g_dlgstart, (void *)g_dlgframe, (void *)g_dlg_active, ok_tr,
+         (void *)g_qfmlock, (void *)g_showinv, (void *)g_invcreate, (void *)g_invraw);
+}
+
+
+/* ==== 0.16.1 =============================================================================================
+ * a) NPCs only ever fought the host. Host AI (t_mhitman::UpdateEnemyInfo +0x48950) walks the enemy sides
+ *    (sideGetEnemyUnit; the guest IS on the player side since 0.14.5) and keeps a unit only if
+ *    vcall +0xF8 IsSensible (t_unit +0x94500: rigid body +0x928 present and its flags +8 without bit 8)
+ *    and then IsEnemyVisibleIn (+0x158) from the unit's position +0x20. On the host the guest's player is a
+ *    server object (sv) the host does not simulate - the guest moves its own copy (cl). Host, every frame:
+ *    keep the sv object at the cl position, and IsSensible says yes for a living guest player that has a
+ *    rigid body (t_player vtable slot +0xF8). Logged every 10 s so we can see which test failed.
+ * b) Which host NPCs the guest does not have: every 30 s the guest sends the set of host pids it has
+ *    (kind 11, bitmap); the host lists its actors missing there, with distance and net flags. */
+#define K_HAVE 11
+#pragma pack(push, 1)
+struct ext_have { struct ext_hdr h; BYTE bits[512]; };
+#pragma pack(pop)
+typedef int (__fastcall *fn_sensible)(void *self, void *edx);
+static fn_sensible o_sensible; static int g_sens_on, g_sens_forced; static BYTE *g_game_base;
+static int is_guest_player(BYTE *e)
+{
+    return is_play(e) && !IsBadReadPtr(e, 0x940) && *(int *)(e + 0x1A4) > 0 && *(int *)(e + 0x938) != 0xA;
+}
+static int __fastcall my_sensible(void *self, void *edx)
+{
+    BYTE *e = (BYTE *)self, *rb; int r = o_sensible(self, edx);
+    if (r || !g_sens_on || *V.mode != 3 || !is_guest_player(e)) return r;
+    rb = *(BYTE **)(e + 0x928);
+    if (!rb || IsBadReadPtr(rb, 0x10)) {
+        /* 0.16.2: the host's copy of a guest player never gets a rigid body. The only users of a TARGET's
+         * IsSensible in the AI are the two calls in UpdateEnemyInfo (t_mhitman +0x48950..+0x49350, t_robot
+         * +0x76800..+0x77240), and they do not touch its rigid body afterwards: say yes there only. */
+        BYTE *ra = (BYTE *)_ReturnAddress(), *g = g_game_base;
+        if (!g || !((ra >= g + 0x48950 && ra < g + 0x49350) || (ra >= g + 0x76800 && ra < g + 0x77240))) return 0;
+    }
+    g_sens_forced++;
+    return 1;
+}
+static void host_guest_ai_tick(void)
+{
+    static DWORD last_scan, last_log; static int pids[8], np, logs; DWORD now = GetTickCount(); int i;
+    if (now - last_scan > 1000) {
+        int p; last_scan = now; np = 0;
+        for (p = 1; p < 4096 && np < 8; p++) if (is_guest_player((BYTE *)V.sv_ent[p])) pids[np++] = p;
+    }
+    for (i = 0; i < np; i++) {
+        BYTE *sv = (BYTE *)V.sv_ent[pids[i]], *cl = g_cl_ent ? (BYTE *)g_cl_ent[pids[i]] : NULL, *rb;
+        float d[3], dd = -1; int k, moved = 0;
+        if (!is_guest_player(sv)) continue;
+        if (is_play(cl) && cl != sv && !IsBadReadPtr(cl, 0x30)) {
+            for (k = 0; k < 3; k++) d[k] = ((float *)(cl + 0x20))[k] - ((float *)(sv + 0x20))[k];
+            dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if (dd > 30.0f * 30.0f && dd < 1e12f) { move_ent(sv, d); moved = 1; }
+        }
+        if (now - last_log > 10000 && logs < 40) {
+            rb = *(BYTE **)(sv + 0x928);
+            logf("host: guest player %d for NPC AI: sv-cl distance %.0f%s, rigid body %p flags %02X, sensible %d (forced %d so far), side byte %d, state %d",
+                 pids[i], dd >= 0 ? (float)sqrt(dd) : -1.0f, moved ? " -> moved sv to the guest's position" : "", (void *)rb,
+                 rb && !IsBadReadPtr(rb, 12) ? rb[8] : 0xFF, o_sensible ? o_sensible(sv, NULL) : -1, g_sens_forced,
+                 sv[0xAFC], *(int *)(sv + 0x938));
+            logs++;
+        }
+    }
+    if (now - last_log > 10000) last_log = now;
+}
+static void host_have_rx(BYTE *b, int n)
+{
+    struct ext_have *m = (struct ext_have *)b; static int logs; int p, miss = 0, shown = 0, o = 0, gp = 0; char line[1400], nm[5];
+    float *gpos = NULL;
+    if (n < (int)sizeof *m || logs >= 12) return;
+    for (p = 1; p < 4096; p++) if (is_guest_player((BYTE *)V.sv_ent[p])) { gp = p; gpos = (float *)((BYTE *)V.sv_ent[p] + 0x20); break; }
+    line[0] = 0;
+    for (p = 1; p <= 0xC00; p++) {
+        BYTE *e = (BYTE *)V.sv_ent[p]; DWORD t; float dist = -1;
+        if (!e || IsBadReadPtr(e, 0x40)) continue;
+        t = *(DWORD *)(e + 8);
+        if (t == 0x706C6179 || !dedupe_type(t) || (m->bits[p >> 3] & (1 << (p & 7)))) continue;
+        miss++;
+        if (shown < 15 && o < (int)sizeof line - 90) {
+            if (gpos) { float dx = ((float *)(e + 0x20))[0] - gpos[0], dz = ((float *)(e + 0x20))[2] - gpos[2]; dist = (float)sqrt(dx * dx + dz * dz); }
+            tname(t, nm);
+            o += _snprintf(line + o, sizeof line - o - 1, " %d %s d=%.0f net=%02X/%02X bit=%02X;", p, nm, dist, e[0x39], e[0x3A], V.sv_bits ? V.sv_bits[p * 31 + 1] : 0xFF);
+            shown++;
+        }
+    }
+    line[o > 0 ? o : 0] = 0;
+    logs++;
+    logf("npcs: host actors the guest does NOT have: %d (guest player %d):%s", miss, gp, line);
+}
+static void guest_have_tick(void)
+{
+    static DWORD last, start; static int sent; DWORD now = GetTickCount(); struct ext_have m; int p;
+    if (!start) start = now;
+    if (sent >= 12 || now - start < 20000 || now - last < 30000 || !g_cl_ent) return;
+    last = now; sent++;
+    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_HAVE; m.h.seq = now;
+    for (p = 1; p <= 0xC00; p++) if (g_cl_ent[p] && !V.sv_ent[p]) m.bits[p >> 3] |= (BYTE)(1 << (p & 7));
+    sync_send(0, &m, sizeof m);
+}
+static void install_0161(BYTE *g, int host)
+{
+    DWORD old; void **slot = (void **)(g + 0xEB3B8 + 0xF8);
+    g_game_base = g;
+    if (!host) return;
+    g_sens_on = GetPrivateProfileIntA("coop", "npcs_target_guest", 1, g_ini);
+    if (g_sens_on && *slot == (void *)(g + 0x94500) && g[0x94500] == 0x8B && g[0x94501] == 0x81) {
+        o_sensible = (fn_sensible)*slot;
+        VirtualProtect(slot, 4, PAGE_READWRITE, &old); *slot = (void *)my_sensible; VirtualProtect(slot, 4, old, &old);
+        logf("host: NPC AI sees guest players (t_player IsSensible hooked, sv position follows the guest)");
+    } else logf("host: t_player IsSensible slot differs (%p), guest targeting hook not installed", *slot);
+}
+
+/* ==== 0.16.4 =============================================================================================
+ * A dead host NPC still said "talk" on the guest. The game's own GetActionID (t_mhitman +0x514F0,
+ * t_npc +0x5C970, t_walkunit +0xA14F0) answers 2 = search body when the state +0x938 is 0xA (dead), but the
+ * guest's copy of a host NPC never gets that state. The host now sends the set of its dead actors
+ * (kind 12, bitmap by pid, every 500 ms), and on the guest those three functions answer 2 for a host copy
+ * in that set - so the HUD box, the quick menu and the use key all treat it as a body. */
+#define K_DEAD 12
+static int g_dead_on;
+#pragma pack(push, 1)
+struct ext_dead { struct ext_hdr h; BYTE bits[512]; int hold; };
+#pragma pack(pop)
+typedef BYTE (__fastcall *fn_act)(void *self, void *edx);
+static BYTE g_dead_bits[512]; static int g_dead_have, g_dead_hits; static fn_act o_act[3];
+static int dead_copy(BYTE *e)
+{
+    int p;
+    if (!g_dead_have || *V.mode != 4 || !e || !g_cl_ent) return 0;
+    p = *(short *)(e + 0x14);
+    return p > 0 && p < 4096 && g_cl_ent[p] == (void *)e && (g_dead_bits[p >> 3] & (1 << (p & 7)));
+}
+static BYTE __fastcall my_act0(void *e, void *edx) { if (dead_copy((BYTE *)e)) { g_dead_hits++; return 2; } return o_act[0](e, edx); }
+static BYTE __fastcall my_act1(void *e, void *edx) { if (dead_copy((BYTE *)e)) { g_dead_hits++; return 2; } return o_act[1](e, edx); }
+static BYTE __fastcall my_act2(void *e, void *edx) { if (dead_copy((BYTE *)e)) { g_dead_hits++; return 2; } return o_act[2](e, edx); }
+static void dead_guest_rx(BYTE *b, int n)
+{
+    struct ext_dead *m = (struct ext_dead *)b; static int logs; int p, c = 0;
+    if (n < (int)sizeof *m) return;
+    g_host_hold = m->hold;
+    if (!g_dead_on) return;
+    if (memcmp(g_dead_bits, m->bits, sizeof g_dead_bits) || !g_dead_have) {
+        memcpy(g_dead_bits, m->bits, sizeof g_dead_bits);
+        for (p = 1; p < 4096; p++) if (g_dead_bits[p >> 3] & (1 << (p & 7))) c++;
+        if (logs++ < 30) logf("guest: host says %d of its NPCs are dead (shown as bodies here, %d prompts changed so far)", c, g_dead_hits);
+    }
+    g_dead_have = 1;
+}
+static void host_dead_tick(void)
+{
+    static DWORD last; static struct ext_dead m; DWORD now = GetTickCount(); int p;
+    if (now - last < 500) return;
+    last = now;
+    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_DEAD; m.h.seq = now;
+    for (p = 1; p < 4096; p++) {
+        BYTE *e = (BYTE *)V.sv_ent[p]; DWORD t;
+        if (!e || IsBadReadPtr(e, 0x940)) continue;
+        t = *(DWORD *)(e + 8);
+        if (t == 0x706C6179 || !dedupe_type(t)) continue;
+        if (g_dead_on && *(int *)(e + 0x938) == 0xA) m.bits[p >> 3] |= (BYTE)(1 << (p & 7));
+    }
+    m.hold = held_body();
+    sync_send(1, &m, sizeof m);
+}
+static int hook_act(BYTE *g, int i, DWORD off, int len, const BYTE *want, void *fn)
+{
+    BYTE *f = g + off, *tr; DWORD old; int k;
+    for (k = 0; k < len; k++) if (f[k] != want[k]) return 0;
+    tr = (BYTE *)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tr) return 0;
+    memcpy(tr, f, len); tr[len] = 0xE9; *(DWORD *)(tr + len + 1) = (DWORD)((f + len) - (tr + len + 5));
+    o_act[i] = (fn_act)tr;
+    VirtualProtect(f, len, PAGE_EXECUTE_READWRITE, &old);
+    f[0] = 0xE9; *(DWORD *)(f + 1) = (DWORD)((BYTE *)fn - (f + 5));
+    for (k = 5; k < len; k++) f[k] = 0x90;
+    VirtualProtect(f, len, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), f, len);
+    return 1;
+}
+static void install_0164(BYTE *g, int host)
+{
+    static const BYTE mov938[6] = { 0x8B, 0x81, 0x38, 0x09, 0x00, 0x00 }, cmp938[7] = { 0x83, 0xB9, 0x38, 0x09, 0x00, 0x00, 0x0A };
+    int a, b, c;
+    g_dead_on = GetPrivateProfileIntA("coop", "dead_npcs_lootable", 1, g_ini);
+    if (!g_dead_on) { logf("0.16.4: dead host NPCs as bodies on the guest off (dead_npcs_lootable=0)"); return; }   /* the packet itself still goes out (0.16.6) */
+    if (host) { logf("0.16.4: host sends its dead NPCs to guests"); return; }
+    a = hook_act(g, 0, 0x514F0, 6, mov938, (void *)my_act0);
+    b = hook_act(g, 1, 0x5C970, 6, mov938, (void *)my_act1);
+    c = hook_act(g, 2, 0xA14F0, 7, cmp938, (void *)my_act2);
+    logf("0.16.4: guest shows dead host NPCs as bodies (GetActionID hooks: mhitman %d, npc %d, walkunit %d)", a, b, c);
+}
+
+/* ==== 0.16.6 =============================================================================================
+ * a) One player per body at a time (as the original multiplayer did with its inventory locks): the host
+ *    sends the body it has open (in the K_DEAD packet), the guest sends its own (K_HOLD 15). qfmPoint (the
+ *    quick menu that opens when you look at a body) and the full search screen refuse a body the other
+ *    player has open; if both look at once the host keeps it.
+ * b) Host NPCs out of place on the guest (tracers from an "invisible" shooter): every second the host sends
+ *    where its NPCs near a guest really are (K_APOS 16); a guest copy more than 3 m away is moved there.
+ * c) Sleeping on the guest stayed black: sleepNewFrame (fade back in, add the slept hours) sits in the
+ *    gameNewFrame block that only runs in stMode 1/2, so it never ran on the guest. The guest runs it now
+ *    and tells the host how long it slept (K_SLEEP 17) so the shared clock moves for both.
+ * d) Any other fade to black the guest never comes back from (the fade in is often server-only code):
+ *    20 s after a fade out with no fade in, no dialog and no sleep running, the guest fades back in. */
+#define K_HOLD  15
+#define K_APOS  16
+#define K_SLEEP 17
+#define APOS_MAX 96
+#pragma pack(push, 1)
+struct ext_hold { struct ext_hdr h; int pid; };
+struct ext_apos { struct ext_hdr h; int n; struct { short pid; float p[3]; } e[APOS_MAX]; };
+struct ext_sleep { struct ext_hdr h; float secs; };
+#pragma pack(pop)
+static BYTE *g_qfmpoint_ret, *g_sm_done, *g_qfmlock_fn; static int g_qb, g_qb2, g_pos_on, g_sleep_share;
+static fn_v15 g_sleep_fn; static float *g_sleep_t, *g_sleep_secs;
+static int qfm_blocked(int pid)
+{
+    static DWORD last_msg; int b = 0; DWORD now = GetTickCount();
+    if (pid <= 0 || pid >= 4096) return 0;
+    if (*V.mode == 3) b = g_guest_hold == pid && now - g_guest_hold_t < 2500 && held_body() != pid;
+    else if (*V.mode == 4) b = g_host_hold == pid;
+    if (b && now - last_msg > 4000) {
+        static int logs; last_msg = now;
+        aprint("The other player is searching this body.");
+        if (logs++ < 20) logf("%s: body %d is open on the other machine - not opened here", *V.mode == 3 ? "host" : "guest", pid);
+    }
+    return b;
+}
+static int __cdecl qfm_block_c(int pid) { return qfm_blocked(pid); }
+static __declspec(naked) void qfmpoint_stub(void)
+{
+    __asm {
+        pushad
+        push eax
+        call qfm_block_c
+        add esp, 4
+        mov g_qb, eax
+        popad
+        cmp g_qb, 0
+        je ok
+        xor eax, eax
+    ok:
+        sub esp, 8
+        push esi
+        mov esi, eax
+        jmp dword ptr [g_qfmpoint_ret]
+    }
+}
+/* host: StateManual "search body" (call qfmLock at +0x73E07, si = body) */
+static int __cdecl sm_open_c(int si) { return qfm_blocked((short)si); }
+static __declspec(naked) void sm_open_stub(void)
+{
+    __asm {
+        pushad
+        push esi
+        call sm_open_c
+        add esp, 4
+        mov g_qb2, eax
+        popad
+        cmp g_qb2, 0
+        jne blocked
+        jmp dword ptr [g_qfmlock_fn]
+    blocked:
+        add esp, 4
+        jmp dword ptr [g_sm_done]
+    }
+}
+static void guest_hold_tick(void)
+{
+    static DWORD last; static int lastp; struct ext_hold m; DWORD now = GetTickCount(); int p = held_body();
+    if (p > 0 && (!g_cl_ent || !g_cl_ent[p] || (V.sv_ent[p] && V.sv_ent[p] != g_cl_ent[p]))) p = 0;   /* our own things are ours */
+    if (p == lastp && now - last < 1000) return;
+    if (now - last < 150) return;
+    last = now; lastp = p;
+    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_HOLD; m.h.seq = now; m.pid = p;
+    sync_send(0, &m, sizeof m);
+}
+static void host_hold_rx(BYTE *b, int n)
+{
+    struct ext_hold *m = (struct ext_hold *)b; static int last, logs;
+    if (n < (int)sizeof *m) return;
+    g_guest_hold = m->pid; g_guest_hold_t = GetTickCount();
+    if (m->pid != last && logs < 40) { logs++; logf("host: guest %s body %d", m->pid ? "has opened" : "closed", m->pid ? m->pid : last); }
+    last = m->pid;
+}
+static int pos_skip_type(DWORD t)
+{
+    return t == 0x706C6179 || t == 'body' || t == 'bird' || t == 'fish' || t == 'bfly' || t == 'parr' || !dedupe_type(t);
+}
+static void host_apos_tick(void)
+{
+    static DWORD last; static struct ext_apos m; DWORD now = GetTickCount(); float gp[8][3]; int ng = 0, p, k;
+    if (!g_pos_on || now - last < 1000) return;
+    last = now;
+    for (p = 1; p < 4096 && ng < 8; p++) if (is_guest_player((BYTE *)V.sv_ent[p])) abs_pos((BYTE *)V.sv_ent[p], gp[ng++]);
+    if (!ng) return;
+    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_APOS; m.h.seq = now;
+    for (p = 1; p <= 0xC00 && m.n < APOS_MAX; p++) {
+        BYTE *e = (BYTE *)V.sv_ent[p]; float a[3]; int near_ = 0;
+        if (!e || IsBadReadPtr(e, 0x940) || pos_skip_type(*(DWORD *)(e + 8)) || *(int *)(e + 0x938) == 0xA) continue;
+        abs_pos(e, a);
+        for (k = 0; k < ng; k++) { float dx = a[0] - gp[k][0], dz = a[2] - gp[k][2]; if (dx * dx + dz * dz < 15000.0f * 15000.0f) near_ = 1; }
+        if (!near_) continue;
+        m.e[m.n].pid = (short)p; m.e[m.n].p[0] = a[0]; m.e[m.n].p[1] = a[1]; m.e[m.n].p[2] = a[2]; m.n++;
+    }
+    sync_send(1, &m, (int)((BYTE *)&m.e[m.n] - (BYTE *)&m));
+}
+static void guest_apos_rx(BYTE *b, int n)
+{
+    struct ext_apos *m = (struct ext_apos *)b; int i, moved = 0, missing = 0, worst = 0; float wd = 0; char nm[5];
+    static int logs, sums; static DWORD last_sum; static int tot_moved, tot_missing;
+    if (!g_pos_on || n < (int)((BYTE *)&m->e - b) || m->n < 0 || m->n > APOS_MAX || n < (int)((BYTE *)&m->e[m->n] - b) || !g_cl_ent) return;
+    for (i = 0; i < m->n; i++) {
+        int p = m->e[i].pid; BYTE *c; float a[3], d[3], dd;
+        if (p <= 0 || p >= 4096) continue;
+        c = (BYTE *)g_cl_ent[p];
+        if (!c || IsBadReadPtr(c, 0x940)) { missing++; continue; }
+        if (V.sv_ent[p] && V.sv_ent[p] != (void *)c) continue;
+        abs_pos(c, a);
+        d[0] = m->e[i].p[0] - a[0]; d[1] = m->e[i].p[1] - a[1]; d[2] = m->e[i].p[2] - a[2];
+        dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if (dd > 300.0f * 300.0f && dd < 1e12f) {
+            move_ent(c, d); moved++;
+            if (dd > wd) { wd = dd; worst = p; }
+            if (logs < 40) { logs++; tname(*(DWORD *)(c + 8), nm); logf("npcs: host NPC %d (%s) was %.0f units away from where the host has it - moved here", p, nm, (float)sqrt(dd)); }
+        }
+    }
+    tot_moved += moved; tot_missing += missing;
+    if (GetTickCount() - last_sum > 30000 && sums < 40) {
+        last_sum = GetTickCount(); sums++;
+        logf("npcs: last 30 s: %d host NPC positions fixed here, %d host NPCs near us missing here (this packet %d NPCs)", tot_moved, tot_missing, m->n);
+        tot_moved = tot_missing = 0;
+    }
+    (void)worst;
+}
+static void host_sleep_rx(BYTE *b, int n)
+{
+    struct ext_sleep *m = (struct ext_sleep *)b; BYTE *g = (BYTE *)GetModuleHandleA("game.dll");
+    if (n < (int)sizeof *m || !g || !(m->secs > 0 && m->secs < 3 * 86400.0f)) return;
+    if (!g_sleep_share) { logf("host: guest slept %.0f game seconds (guest_sleep_moves_time=0, clock not moved)", m->secs); return; }
+    *(float *)(g + GT_START) += m->secs;
+    logf("host: guest slept %.0f game seconds - shared clock moved forward", m->secs);
+}
+static void guest_misc_tick(void)
+{
+    static int slogs; DWORD now = GetTickCount();
+    if (g_sleep_fn && g_sleep_t && *g_sleep_t != 0.0f) {
+        float secs = g_sleep_secs ? *g_sleep_secs : 0;
+        g_sleep_fn();
+        if (*g_sleep_t == 0.0f) {
+            struct ext_sleep m;
+            if (slogs++ < 20) logf("guest: sleep finished (%.0f game seconds), screen faded back in", secs);
+            memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_SLEEP; m.h.seq = now; m.secs = secs;
+            sync_send(0, &m, sizeof m);
+        }
+    }
+    if (g_fade_black && o_gmsgout && now - g_fade_t > 20000 && !(g_dlg_active && *g_dlg_active) && !(g_sleep_t && *g_sleep_t != 0.0f)) {
+        static int logs;
+        g_fade_black = 0;
+        o_gmsgout(3, 0x806B, (void *)1, (void *)2);
+        if (logs++ < 20) logf("guest: screen was black for 20 s with nothing to bring it back - faded back in");
+    }
+    guest_hold_tick();
+}
+
+/* 0.16.8 guest: never lock the host's bodies through the game's own network code. The guest's qfmPoint /
+ * qfmLock call stInventoryLock, which sends a lock to the host: the host then locked the body for machine 2
+ * (0.16.7 log "locked by machine 2"), stopped its updates to the guest while it was locked, and the guest's
+ * unlock later wrote the guest's copy back over the host's - items one player put in (the AKM) never reached
+ * the other. Our side channel carries all body changes, so the guest's game skips lock/unlock of host objects. */
+typedef void (__cdecl *fn_invlock)(short pid);
+static fn_invlock o_invlock, o_invunlock; static int g_lock_skips;
+static int host_obj_here(short pid)
+{
+    return *V.mode == 4 && pid > 0 && pid < 4096 && g_cl_ent && g_cl_ent[pid] && (!V.sv_ent[pid] || V.sv_ent[pid] == g_cl_ent[pid]);
+}
+static void __cdecl my_invlock(short pid)
+{
+    if (host_obj_here(pid)) { if (g_lock_skips++ < 10) logf("guest: not locking the host's body %d through the game (our side channel syncs it)", pid); return; }
+    o_invlock(pid);
+}
+static void __cdecl my_invunlock(short pid)
+{
+    if (host_obj_here(pid)) return;
+    o_invunlock(pid);
+}
+static void hook_guest_locks(BYTE *g)
+{
+    void **a = find_iat((HMODULE)g, "vital.dll", "?stInventoryLock@@YAXF@Z"), **b = find_iat((HMODULE)g, "vital.dll", "?stInventoryUnlock@@YAXF@Z");
+    if (a && b) { o_invlock = (fn_invlock)patch_iat(a, (void *)my_invlock); o_invunlock = (fn_invlock)patch_iat(b, (void *)my_invunlock); }
+    logf("0.16.8: guest skips the game's own locks of host bodies: %s", a && b ? "on" : "NOT installed (import not found)");
+}
+static void install_0166(BYTE *g, int host)
+{
+    int ok_q = 0, ok_p = 0, ok_o = 0, ok_s = 0, ok_l = 0; DWORD old;
+    g_pos_on = GetPrivateProfileIntA("coop", "fix_npc_positions", 1, g_ini);
+    g_sleep_share = GetPrivateProfileIntA("coop", "guest_sleep_moves_time", 1, g_ini);
+    if (*(DWORD *)(g + 0xC00AA) == (DWORD)(g + 0x7F5828) && *(DWORD *)(g + 0xC00B1) == (DWORD)(g + 0x7F582C)) {
+        g_q5828 = (short *)(g + 0x7F5828); g_q582c = (short *)(g + 0x7F582C); ok_q = 1;
+    }
+    if (ok_q && GetPrivateProfileIntA("coop", "one_looter_per_body", 1, g_ini)) {
+        BYTE *f = g + 0xBFCA0;
+        if (f[0] == 0x83 && f[1] == 0xEC && f[2] == 0x08 && f[3] == 0x56 && f[4] == 0x8B && f[5] == 0xF0) {
+            g_qfmpoint_ret = f + 6;
+            VirtualProtect(f, 6, PAGE_EXECUTE_READWRITE, &old);
+            f[0] = 0xE9; *(DWORD *)(f + 1) = (DWORD)((BYTE *)qfmpoint_stub - (f + 5)); f[5] = 0x90;
+            VirtualProtect(f, 6, old, &old); FlushInstructionCache(GetCurrentProcess(), f, 6);
+            ok_p = 1;
+        }
+        if (host) {
+            BYTE *c = g + 0x73E07;
+            if (c[0] == 0xE8 && c + 5 + *(int *)(c + 1) == g + 0xC00A0) {
+                g_qfmlock_fn = g + 0xC00A0; g_sm_done = g + 0x74075;
+                VirtualProtect(c, 5, PAGE_EXECUTE_READWRITE, &old);
+                *(int *)(c + 1) = (int)((BYTE *)sm_open_stub - (c + 5));
+                VirtualProtect(c, 5, old, &old); FlushInstructionCache(GetCurrentProcess(), c, 5);
+                ok_o = 1;
+            }
+        }
+    }
+    {   BYTE *f = (BYTE *)g_invadd;
+        if (f && f[0x36] == 0xB9 && f[0x4B] == 0xE9) {
+            g_invq = *(BYTE ***)(f + 0x37); g_invnewcmd = (fn_v15)(f + 0x50 + *(int *)(f + 0x4C)); ok_l = 1;
+        }
+        g_lockmid = (fn_lockmid)GetProcAddress(GetModuleHandleA("vital.dll"), "?stInventoryGetLockMID@@YAHF@Z");
+        g_invfetch = (fn_invfetch)GetProcAddress(GetModuleHandleA("vital.dll"), "?stInventoryFetch@@YAHF@Z");
+        if (g_lockmid) { BYTE *lm = (BYTE *)g_lockmid;
+            if (lm[0x12] == 0x69 && *(DWORD *)(lm + 0x14) == 0x64C && lm[0x18] == 0x0F && lm[0x19] == 0xBF && lm[0x1A] == 0x80) g_lockmid_tab = *(BYTE **)(lm + 0x1B); }
+    }
+    if (!host) {
+        BYTE *sl = g + 0xC6D60;
+        if (sl[0] == 0xD9 && sl[6] == 0xD9 && *(DWORD *)(sl + 8) == (DWORD)(g + 0x7F5880)) {
+            g_sleep_fn = (fn_v15)sl; g_sleep_t = (float *)(g + 0x7F5880); g_sleep_secs = (float *)(g + 0x7F5884); ok_s = 1;
+        }
+        hook_game_msgout(g);
+        if (GetPrivateProfileIntA("coop", "guest_skip_game_locks", 1, g_ini)) hook_guest_locks(g);
+    }
+    logf("0.16.6: one looter per body %d/%d%s, inventory queue %d (%p), sleep %d, npc position fix %d, guest sleep moves clock %d",
+         ok_q, ok_p, host ? (ok_o ? " + search screen" : " (search screen NOT guarded)") : "", ok_l, (void *)g_invq, ok_s, g_pos_on, g_sleep_share);
+    logf("0.16.7: host waits while a body is still locked (lock owner %p, table %p)", (void *)g_lockmid, (void *)g_lockmid_tab);
+}
+
 static void __cdecl my_taxi(DWORD smid)
 {
     int m = *V.mode;
@@ -2132,8 +3244,8 @@ static void __cdecl my_taxi(DWORD smid)
 }
 static void install_taxi(BYTE *g)
 {
-    BYTE *j = g + 0x73B51; DWORD old;
-    if (!GetPrivateProfileIntA("coop", "client_use_taxi", 1, g_ini)) return;
+    BYTE *j = g + 0x73B51; DWORD old; int taxi = GetPrivateProfileIntA("coop", "client_use_taxi", 1, g_ini);
+    if (!taxi && !GetPrivateProfileIntA("coop", "client_interact", 1, g_ini)) return;
     if (g[0xDEE0] == 0x83 && g[0xDEE1] == 0xEC && g[0xDEE2] == 0x38) g_opentaxi = (fn_v15)(g + 0xDEE0);
     if (j[0] == 0x0F && j[1] == 0x84 && j + 6 + *(int *)(j + 2) == g + 0x74075 && g_opentaxi) {
         g_sm_exit = g + 0x74075;
@@ -2141,7 +3253,7 @@ static void install_taxi(BYTE *g)
         *(int *)(j + 2) = (int)((BYTE *)sm_nosv_stub - (j + 6));
         VirtualProtect(j + 2, 4, old, &old);
     } else logf("guest: StateManual bytes differ, taxi stand not hooked");
-    if (g[0xC87A0] == 0x81 && g[0xC87A1] == 0xEC) {
+    if (taxi && g[0xC87A0] == 0x81 && g[0xC87A1] == 0xEC) {
         g_taxi_fn = g + 0xC87A0;
         if (!patch_call(g + 0x15334, g_taxi_fn, (void *)my_taxi)) { g_taxi_fn = NULL; logf("guest: taxi call site differs"); }
     }
@@ -2208,10 +3320,31 @@ static void guest_bm_register(void)
  * SetInfocusPID+0x509 when walking up to a corpse. There the trace now ignores host-only entities. */
 typedef int (__cdecl *fn_trace)(int pid, void *a, void *b, DWORD d);
 static fn_trace o_trace;
+/* ---- 0.16 guest "proxy": the host's NPCs, corpses and items exist on the guest only in cl_ent, and the
+ * look-at code (SetInfocusPID), the HUD prompt (gamecodeNewFrame: cur_highlight_pid -> msg 0x76 with the
+ * object's name and action) and the quick menus read sv_ent. While those run, the host object the guest
+ * looks at is put into sv_ent[pid] (the same object the guest draws) and taken out right after, so the
+ * guest's own server loops never see it. Every reader of those slots outside the window null-checks. */
+static int g_px_pid[8], g_npx; static void *g_px_ent[8];
+static void proxy_on(int pid)
+{
+    void *c;
+    if (g_npx >= 8 || pid <= 0 || pid >= 4096 || !g_cl_ent || V.sv_ent[pid]) return;
+    c = (void *)g_cl_ent[pid];
+    if (!c || IsBadReadPtr(c, 0x940)) return;
+    V.sv_ent[pid] = c; g_px_pid[g_npx] = pid; g_px_ent[g_npx] = c; g_npx++;
+}
+static void __cdecl proxy_off(void)
+{
+    while (g_npx > 0) { g_npx--; if (V.sv_ent[g_px_pid[g_npx]] == g_px_ent[g_npx]) V.sv_ent[g_px_pid[g_npx]] = NULL; }
+}
 static int __cdecl my_trace(int pid, void *a, void *b, DWORD d)
 {
     int r = (short)o_trace(pid, a, b, d);
-    if (*V.mode == 4 && r > 0 && r < 4096 && !V.sv_ent[r]) return 0;
+    if (*V.mode == 4 && r > 0 && r < 4096 && !V.sv_ent[r]) {
+        if (g_interact_on) { proxy_on(r); if (V.sv_ent[r]) g_trace_pid = r; return V.sv_ent[r] ? r : 0; }   /* the SetInfocusPID wrapper clears it */
+        return 0;
+    }
     return r;
 }
 
@@ -2351,6 +3484,10 @@ static void world_sync_tick(void)
         if (g_sync_on) sync_open(host);
         install_014(g, host);
         install_015(g, host);
+        install_016(g, host);
+        install_0161(g, host);
+        install_0164(g, host);
+        install_0166(g, host);
         if (host) hook_game_msgout(g);
     }
     ready = host || *((BYTE *)GetModuleHandleA(NULL) + 0xDE3928);
@@ -2368,6 +3505,12 @@ static void world_sync_tick(void)
     if (!host && ready) guest_bm_register();
     if (!host && ready && g_click_map && g_cdoor) guest_door_mirror();
     tick_015(g, host, ready);
+    if (!host && ready) interact_tick();
+    if (host && ready && g_sens_on) host_guest_ai_tick();
+    if (host && ready && g_sync != INVALID_SOCKET) { host_dead_tick(); host_apos_tick(); }
+    if (!host && ready && g_sync != INVALID_SOCKET) guest_misc_tick();
+    if (host && ready && g_sync != INVALID_SOCKET) inv_host_tick();
+    if (!host && ready && g_sync != INVALID_SOCKET) guest_have_tick();
     if (ready) npc_census(host);
     if (!host && ready) {
         static DWORD last; DWORD now = GetTickCount();
@@ -2777,7 +3920,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID r)
         sprintf(lp, "%sCoopTest", g_dir); CreateDirectoryA(lp, NULL);
         sprintf(lp, "%sCoopTest\\bp_coop_%lu.log", g_dir, GetCurrentProcessId());
         g_log = fopen(lp, "w");
-        logf("bp_coop 0.15.7 loaded, pid %lu. mode=%s host_ip=%s name=%s max_players=%d two_instances=%d",
+        logf("bp_coop 0.16.8 loaded, pid %lu. mode=%s host_ip=%s name=%s max_players=%d two_instances=%d",
              GetCurrentProcessId(), g_mode, g_ip, g_name, g_maxplayers, g_two);
         install_hooks();
         g_main_tid = GetCurrentThreadId();

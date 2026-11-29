@@ -16,7 +16,7 @@ The mod is a single proxy `dinput.dll` (written in C) placed in the game folder,
 | Area | State |
 |---|---|
 | Joining a host, seeing each other, movement | ✅ synced, low latency |
-| NPCs, animals, bodies of the host's world on the guest | ✅ most of them (guest's own copies are removed) — some still unsynced |
+| NPCs, animals, bodies of the host's world on the guest | ✅ the guest uses the host's copies only; NPCs out of place on the guest are moved back |
 | Enemy NPCs target the guest too | ✅ |
 | Guest shooting / killing the host's NPCs | ✅ (some hits do not register) |
 | Doors and buttons | ✅ |
@@ -28,6 +28,10 @@ The mod is a single proxy `dinput.dll` (written in C) placed in the game folder,
 | Quests / missions host → guest (PDA, target marker) | 🧪 new |
 | Faction reputation host → guest (+ HUD arrows) | 🧪 new |
 | Taxi for the guest | 🧪 new |
+| Guest talking to the host's NPCs (dialogs, trade) | 🧪 new (0.16) |
+| Guest looting the host's bodies, picking up items | 🧪 new (0.16) — one player per body at a time; still being tested |
+| Dead NPCs show "search body" on the guest | 🧪 new (0.16.4) |
+| Sleeping (motel) on the guest | 🧪 new (0.16.6) — moves the shared clock for both |
 | Admin console (teleport, bring, goto, money, time, scripts) | 🧪 new |
 | Guest using the host's cars | ❌ guest walks through them, cannot drive them |
 | Guest-only quest progress (dialogs, item pickups) reaching the host | ❌ |
