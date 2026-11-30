@@ -32,8 +32,8 @@ The mod is a single proxy `dinput.dll` (written in C) placed in the game folder,
 | Guest looting the host's bodies, picking up items | 🧪 new (0.16) — one player per body at a time; still being tested |
 | Dead NPCs show "search body" on the guest | 🧪 new (0.16.4) |
 | Sleeping (motel) on the guest | 🧪 new (0.16.6) — moves the shared clock for both |
-| Shops for the guest (goods, vendor money, daily restock) | 🧪 new (0.16.9–0.16.10) — one trader per vendor at a time |
-| Admin console (teleport, bring, goto, money, time, scripts) | 🧪 new |
+| Shops for the guest (goods, paying, vendor money, daily restock) | 🧪 new (0.16.9–0.16.12) — one trader per vendor at a time |
+| Admin console + admin menu window (teleport, bring, goto, money, time, rank, skills, give items, scripts) | 🧪 new (menu 0.16.12) |
 | Guest using the host's cars | ❌ guest walks through them, cannot drive them |
 | Guest-only quest progress (dialogs, item pickups) reaching the host | ❌ |
 
@@ -82,15 +82,21 @@ Without the launcher: the host runs `CoopTest\start_host.ps1`, the guest runs
 Always restart all copies together. After a session, `CoopTest\tools\results.ps1` summarizes the logs
 (`CoopTest\bp_coop_<pid>.log`).
 
-### Admin console
+### Admin menu and console
 
-With `admin_console=1` a console window opens next to each game. Type `help`:
+With `admin_gui=1` an **admin menu** window opens next to each game: a player list (go to / bring),
+teleport and unstuck, money, time, faction rank, skills, quest log, profile save/load, and an item
+browser — *Find by name* or *Items the host has and I don't* (for quest items the guest never got),
+then *Give me selected item*. The box at the bottom runs any console command.
+
+With `admin_console=1` a text console opens as well. Type `help`:
 
 ```
 players | pos | tp X Y Z | goto [PID] | bring PID|all | mark | back | up [units]
 rank | rank SIDE VALUE | money AMOUNT | exp INDEX VALUE | time +HOURS (host)
 quests | cmd TEXT (raw game console command, e.g. "cmd GET TIME")
 profile save | profile load | exec FILE (one command per line, "wait MS" pauses)
+give SID [COUNT] | finditem TEXT | hostitems (guest: items the host has and you lack)
 ```
 
 `coop_autoexec.txt` in the game folder runs automatically once the world is loaded

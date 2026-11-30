@@ -1085,6 +1085,7 @@ static void host_hold_rx(BYTE *b, int n);
 static void guest_apos_rx(BYTE *b, int n);
 static void guest_vpos_rx(BYTE *b, int n);
 static void tmoney_rx(int host, BYTE *b, int n);
+static void pinv_rx(int host, BYTE *b, int n);
 static void host_sleep_rx(BYTE *b, int n);
 static void sync_host_tick(BYTE *g)
 {
@@ -1679,12 +1680,20 @@ static BYTE g_msbuf[MS_MAX], g_msrx[MS_MAX], g_msgot[MS_MAX / MS_CHUNK + 1];
 static DWORD g_ms_len, g_ms_ver, g_ms_sendoff, g_ms_rxver, g_ms_rxlen, g_ms_applied;
 static CRITICAL_SECTION g_aq_cs; static char g_aq[32][256]; static volatile LONG g_aq_h, g_aq_t; static HANDLE g_acon_out;
 static void admin_exec(char *line, int depth);
+static void pinv_request(void); static void give_item(int sid, int cnt); static void find_item(const char *txt);
 
+static char g_gl[64][1024]; static volatile LONG g_gl_h, g_gl_t; static int g_gui_on;   /* 0.16.12 admin menu output */
 static void aprint(const char *fmt, ...)
 {
     char b[1024]; va_list ap; DWORD w;
     va_start(ap, fmt); _vsnprintf(b, sizeof b - 2, fmt, ap); va_end(ap); b[sizeof b - 2] = 0;
     logf("admin: %s", b);
+    if (g_gui_on && g_inited15) {
+        EnterCriticalSection(&g_aq_cs);
+        if (g_gl_h - g_gl_t >= 64) g_gl_t++;
+        strncpy(g_gl[g_gl_h % 64], b, 1023); g_gl[g_gl_h % 64][1023] = 0; g_gl_h++;
+        LeaveCriticalSection(&g_aq_cs);
+    }
     if (g_acon_out) { strcat(b, "\n"); WriteConsoleA(g_acon_out, b, (DWORD)strlen(b), &w, NULL); }
 }
 
@@ -1709,6 +1718,169 @@ static DWORD WINAPI admin_console_thread(LPVOID u)
         while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
         if (n) admin_push(line);
     }
+}
+
+/* ---- 0.16.12: admin menu window (admin_gui=1). Every button queues an admin command (run on the game
+ * thread by admin_tick, like typed ones); what the commands print comes back through aprint's ring. ---- */
+#pragma comment(lib, "gdi32.lib")
+enum { G_PL = 1000, G_PLREF, G_GOTO, G_BRING, G_BRINGALL, G_X, G_Y, G_Z, G_TP, G_POS, G_MARK, G_BACK, G_UP,
+       G_MONEY, G_MONEYB, G_HOURS, G_TIMEB, G_RANKB, G_FIND, G_FINDB, G_HOSTB, G_IT, G_CNT, G_GIVE,
+       G_QUESTS, G_PSAVE, G_PLOAD, G_CMD, G_CMDB, G_OUT, G_SIDE, G_RVAL, G_RSET, G_EXPI, G_EXPV, G_EXPB };
+static HWND g_gw, g_gout;
+static int g_gpl_fill, g_git_fill;
+static HWND gui_ctl(HWND p, const char *cls, const char *txt, DWORD st, int x, int y, int w, int h, int id)
+{
+    HWND c = CreateWindowExA(!strcmp(cls, "EDIT") || !strcmp(cls, "LISTBOX") ? WS_EX_CLIENTEDGE : 0, cls, txt,
+                             WS_CHILD | WS_VISIBLE | st, x, y, w, h, p, (HMENU)(INT_PTR)id, GetModuleHandleA(NULL), NULL);
+    SendMessageA(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+    return c;
+}
+static void gui_txt(int id, char *b, int n) { GetDlgItemTextA(g_gw, id, b, n); }
+static int gui_sel_num(int id, const char *key)
+{
+    char b[300], *t; int i = (int)SendDlgItemMessageA(g_gw, id, LB_GETCURSEL, 0, 0);
+    if (i < 0) return 0;
+    SendDlgItemMessageA(g_gw, id, LB_GETTEXT, i, (LPARAM)b);
+    t = strstr(b, key); return t ? atoi(t + strlen(key)) : 0;
+}
+static void gui_push(const char *fmt, ...)
+{
+    char b[256]; va_list ap; va_start(ap, fmt); _vsnprintf(b, sizeof b - 1, fmt, ap); va_end(ap); b[sizeof b - 1] = 0;
+    admin_push(b);
+}
+static void gui_line(const char *l)
+{
+    int n = GetWindowTextLengthA(g_gout); char b[1100];
+    if (n > 28000) { SendMessageA(g_gout, EM_SETSEL, 0, 14000); SendMessageA(g_gout, EM_REPLACESEL, 0, (LPARAM)""); n = GetWindowTextLengthA(g_gout); }
+    sprintf(b, "%.1000s\r\n", l);
+    SendMessageA(g_gout, EM_SETSEL, n, n); SendMessageA(g_gout, EM_REPLACESEL, 0, (LPARAM)b);
+    if (g_gpl_fill && !strncmp(l, "pid ", 4)) SendDlgItemMessageA(g_gw, G_PL, LB_ADDSTRING, 0, (LPARAM)l);
+    if (g_git_fill && !strncmp(l, "  SID ", 6)) SendDlgItemMessageA(g_gw, G_IT, LB_ADDSTRING, 0, (LPARAM)(l + 2));
+    if (!strncmp(l, "me (pid ", 8)) {
+        float q[3]; const char *t = strstr(l, " at ");
+        if (t && sscanf(t + 4, "%f %f %f", &q[0], &q[1], &q[2]) == 3) {
+            char v[32]; sprintf(v, "%.0f", q[0]); SetDlgItemTextA(g_gw, G_X, v);
+            sprintf(v, "%.0f", q[1]); SetDlgItemTextA(g_gw, G_Y, v); sprintf(v, "%.0f", q[2]); SetDlgItemTextA(g_gw, G_Z, v);
+        }
+    }
+}
+static LRESULT CALLBACK gui_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
+{
+    char a[200], b[64], c[64]; int id = LOWORD(wp), k;
+    if (m == WM_TIMER) {
+        for (;;) {
+            char l[1024]; int got = 0;
+            EnterCriticalSection(&g_aq_cs);
+            if (g_gl_t != g_gl_h) { strcpy(l, g_gl[g_gl_t % 64]); g_gl_t++; got = 1; }
+            LeaveCriticalSection(&g_aq_cs);
+            if (!got) break;
+            gui_line(l);
+        }
+        return 0;
+    }
+    if (m == WM_CLOSE) { ShowWindow(w, SW_MINIMIZE); return 0; }
+    if (m != WM_COMMAND || HIWORD(wp) != BN_CLICKED) {
+        if (m == WM_COMMAND && id == G_PL && HIWORD(wp) == LBN_DBLCLK) { k = gui_sel_num(G_PL, "pid "); if (k) gui_push("goto %d", k); }
+        if (m == WM_COMMAND && id == G_IT && HIWORD(wp) == LBN_DBLCLK) { k = gui_sel_num(G_IT, "SID "); gui_txt(G_CNT, b, 16); if (k) gui_push("give %d %d", k, atoi(b) > 0 ? atoi(b) : 1); }
+        return DefWindowProcA(w, m, wp, lp);
+    }
+    switch (id) {
+    case G_PLREF: SendDlgItemMessageA(w, G_PL, LB_RESETCONTENT, 0, 0); g_gpl_fill = 1; admin_push("players"); break;
+    case G_GOTO: k = gui_sel_num(G_PL, "pid "); if (k) gui_push("goto %d", k); else admin_push("goto"); break;
+    case G_BRING: k = gui_sel_num(G_PL, "pid "); if (k) gui_push("bring %d", k); else aprint("pick a player in the list first"); break;
+    case G_BRINGALL: admin_push("bring all"); break;
+    case G_TP: gui_txt(G_X, a, 32); gui_txt(G_Y, b, 32); gui_txt(G_Z, c, 32); gui_push("tp %s %s %s", a, b, c); break;
+    case G_POS: admin_push("pos"); break;
+    case G_MARK: admin_push("mark"); break;
+    case G_BACK: admin_push("back"); break;
+    case G_UP: admin_push("up"); break;
+    case G_MONEYB: gui_txt(G_MONEY, a, 32); gui_push("money %d", atoi(a)); break;
+    case G_TIMEB: gui_txt(G_HOURS, a, 32); gui_push("time %s", a[0] ? a : "1"); break;
+    case G_RANKB: admin_push("rank"); break;
+    case G_RSET: gui_txt(G_SIDE, a, 16); gui_txt(G_RVAL, b, 32); if (a[0] && b[0]) gui_push("rank %d %s", atoi(a), b); break;
+    case G_EXPB: gui_txt(G_EXPI, a, 16); gui_txt(G_EXPV, b, 32); if (a[0] && b[0]) gui_push("exp %d %s", atoi(a), b); break;
+    case G_FINDB: SendDlgItemMessageA(w, G_IT, LB_RESETCONTENT, 0, 0); g_git_fill = 1; gui_txt(G_FIND, a, 120); gui_push("finditem %s", a); break;
+    case G_HOSTB: SendDlgItemMessageA(w, G_IT, LB_RESETCONTENT, 0, 0); g_git_fill = 1; admin_push("hostitems"); break;
+    case G_GIVE: k = gui_sel_num(G_IT, "SID "); gui_txt(G_CNT, b, 16);
+        if (k) gui_push("give %d %d", k, atoi(b) > 0 ? atoi(b) : 1); else aprint("pick an item in the list first (Find or Host has)"); break;
+    case G_QUESTS: admin_push("quests"); break;
+    case G_PSAVE: admin_push("profile save"); break;
+    case G_PLOAD: admin_push("profile load"); break;
+    case G_CMDB: gui_txt(G_CMD, a, 190); if (a[0]) { admin_push(a); SetDlgItemTextA(w, G_CMD, ""); } break;
+    }
+    return 0;
+}
+static DWORD WINAPI admin_gui_thread(LPVOID u)
+{
+    WNDCLASSA wc; MSG msg; HWND w; int y; char t[80];
+    memset(&wc, 0, sizeof wc); wc.lpfnWndProc = gui_proc; wc.hInstance = GetModuleHandleA(NULL);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); wc.lpszClassName = "bpcoop_admin"; wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    RegisterClassA(&wc);
+    sprintf(t, "Boiling Point co-op admin (%s)", *V.mode == 4 ? "guest" : "host");
+    g_gw = w = CreateWindowExA(0, "bpcoop_admin", t, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                               40, 40, 700, 640, NULL, NULL, wc.hInstance, NULL);
+    /* players */
+    gui_ctl(w, "BUTTON", "Players", BS_GROUPBOX, 8, 4, 340, 170, 0);
+    gui_ctl(w, "LISTBOX", "", WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY | WS_TABSTOP, 16, 22, 324, 110, G_PL);
+    SendDlgItemMessageA(w, G_PL, LB_SETHORIZONTALEXTENT, 900, 0);
+    gui_ctl(w, "BUTTON", "Refresh", WS_TABSTOP, 16, 138, 70, 26, G_PLREF);
+    gui_ctl(w, "BUTTON", "Go to", WS_TABSTOP, 92, 138, 70, 26, G_GOTO);
+    gui_ctl(w, "BUTTON", "Bring here", WS_TABSTOP, 168, 138, 80, 26, G_BRING);
+    gui_ctl(w, "BUTTON", "Bring all", WS_TABSTOP, 254, 138, 80, 26, G_BRINGALL);
+    /* teleport */
+    gui_ctl(w, "BUTTON", "Position / teleport", BS_GROUPBOX, 8, 178, 340, 86, 0);
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 16, 198, 70, 22, G_X);
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 92, 198, 70, 22, G_Y);
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 168, 198, 70, 22, G_Z);
+    gui_ctl(w, "BUTTON", "Teleport", WS_TABSTOP, 246, 196, 88, 26, G_TP);
+    gui_ctl(w, "BUTTON", "My position", WS_TABSTOP, 16, 228, 78, 26, G_POS);
+    gui_ctl(w, "BUTTON", "Mark", WS_TABSTOP, 100, 228, 54, 26, G_MARK);
+    gui_ctl(w, "BUTTON", "Back to mark", WS_TABSTOP, 160, 228, 84, 26, G_BACK);
+    gui_ctl(w, "BUTTON", "Unstuck (up)", WS_TABSTOP, 250, 228, 84, 26, G_UP);
+    /* character / world */
+    gui_ctl(w, "BUTTON", "Character / world", BS_GROUPBOX, 8, 268, 340, 150, 0);
+    gui_ctl(w, "EDIT", "1000", ES_AUTOHSCROLL | WS_TABSTOP, 16, 288, 90, 22, G_MONEY);
+    gui_ctl(w, "BUTTON", "Add money", WS_TABSTOP, 112, 286, 90, 26, G_MONEYB);
+    gui_ctl(w, "EDIT", "1", ES_AUTOHSCROLL | WS_TABSTOP, 210, 288, 40, 22, G_HOURS);
+    gui_ctl(w, "BUTTON", "+hours (host)", WS_TABSTOP, 254, 286, 86, 26, G_TIMEB);
+    gui_ctl(w, "STATIC", "faction", 0, 16, 322, 40, 18, 0);
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 58, 320, 36, 22, G_SIDE);
+    gui_ctl(w, "STATIC", "rank", 0, 100, 322, 28, 18, 0);
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 130, 320, 50, 22, G_RVAL);
+    gui_ctl(w, "BUTTON", "Set rank", WS_TABSTOP, 186, 318, 70, 26, G_RSET);
+    gui_ctl(w, "BUTTON", "Show ranks", WS_TABSTOP, 262, 318, 78, 26, G_RANKB);
+    gui_ctl(w, "STATIC", "skill 0-13", 0, 16, 354, 56, 18, 0);
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 74, 352, 36, 22, G_EXPI);
+    gui_ctl(w, "STATIC", "value", 0, 116, 354, 30, 18, 0);
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 148, 352, 50, 22, G_EXPV);
+    gui_ctl(w, "BUTTON", "Set skill", WS_TABSTOP, 204, 350, 70, 26, G_EXPB);
+    gui_ctl(w, "BUTTON", "Quests to log", WS_TABSTOP, 16, 384, 90, 26, G_QUESTS);
+    gui_ctl(w, "BUTTON", "Profile save", WS_TABSTOP, 112, 384, 90, 26, G_PSAVE);
+    gui_ctl(w, "BUTTON", "Profile load", WS_TABSTOP, 208, 384, 90, 26, G_PLOAD);
+    /* items */
+    gui_ctl(w, "BUTTON", "Items", BS_GROUPBOX, 356, 4, 328, 414, 0);
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 364, 24, 180, 22, G_FIND);
+    gui_ctl(w, "BUTTON", "Find by name", WS_TABSTOP, 550, 22, 126, 26, G_FINDB);
+    gui_ctl(w, "BUTTON", "Items the host has and I don't (guest)", WS_TABSTOP, 364, 52, 312, 26, G_HOSTB);
+    gui_ctl(w, "LISTBOX", "", WS_VSCROLL | LBS_NOTIFY | WS_TABSTOP, 364, 84, 312, 290, G_IT);
+    gui_ctl(w, "STATIC", "count", 0, 364, 386, 34, 18, 0);
+    gui_ctl(w, "EDIT", "1", ES_AUTOHSCROLL | WS_TABSTOP, 400, 384, 50, 22, G_CNT);
+    gui_ctl(w, "BUTTON", "Give me selected item", WS_TABSTOP, 458, 382, 218, 26, G_GIVE);
+    /* raw command + output */
+    y = 426;
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 8, y, 590, 22, G_CMD);
+    gui_ctl(w, "BUTTON", "Run", WS_TABSTOP | BS_DEFPUSHBUTTON, 604, y - 2, 80, 26, G_CMDB);
+    g_gout = gui_ctl(w, "EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 8, y + 30, 676, 572 - y - 30 + 30, G_OUT);
+    gui_line("Admin menu. The box above runs any console command (help, cmd TEXT, exec FILE...). Double-click a player to go to them, an item to get it.");
+    ShowWindow(w, SW_SHOWNOACTIVATE);
+    SetTimer(w, 1, 200, NULL);
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && msg.hwnd == GetDlgItem(w, G_CMD)) { SendMessageA(w, WM_COMMAND, MAKEWPARAM(G_CMDB, BN_CLICKED), 0); continue; }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && msg.hwnd == GetDlgItem(w, G_FIND)) { SendMessageA(w, WM_COMMAND, MAKEWPARAM(G_FINDB, BN_CLICKED), 0); continue; }
+        if (IsDialogMessageA(w, &msg)) continue;
+        TranslateMessage(&msg); DispatchMessageA(&msg);
+    }
+    return 0;
 }
 
 static void sync_send(int host, void *p, int len)
@@ -1984,6 +2156,7 @@ static void ext_recv(int host, BYTE *b, int n)
     } else if (h->kind == 16) { if (!host) guest_apos_rx(b, n);
     } else if (h->kind == 18) { if (!host) guest_vpos_rx(b, n);
     } else if (h->kind == 19) { tmoney_rx(host, b, n);
+    } else if (h->kind == 20) { pinv_rx(host, b, n);
     } else if (h->kind == 17) { if (host) host_sleep_rx(b, n);
     } else if (h->kind == K_CMD && n >= (int)sizeof(struct ext_cmd)) {
         struct ext_cmd *c = (struct ext_cmd *)b; c->text[sizeof c->text - 1] = 0;
@@ -2017,6 +2190,7 @@ static void admin_exec(char *line, int depth)
         aprint("rank | rank SIDE VALUE (host) | money AMOUNT | exp INDEX VALUE | time +HOURS (host)");
         aprint("quests (print active missions to the log) | cmd TEXT (game console command, e.g. cmd GET TIME)");
         aprint("profile save | profile load (guest character) | exec FILE (one command per line, 'wait MS')");
+        aprint("give SID [COUNT] | finditem TEXT (item SIDs by name) | hostitems (guest: items the host has and you lack)");
     } else if (!strcmp(cmd, "players")) {
         int p; for (p = 1; p < 4096; p++) {
             BYTE *x = (BYTE *)V.sv_ent[p], *c = (BYTE *)g_cl_ent[p]; float q[3];
@@ -2075,6 +2249,12 @@ static void admin_exec(char *line, int depth)
         if (g_gamecon) r = g_gamecon(t);
         if (!r && g_vitalcon) g_vitalcon(t);
         aprint("cmd '%s' sent (game parser %s)", t, r ? "handled it" : "did not, passed to the engine");
+    } else if (!strcmp(cmd, "give")) {
+        give_item(atoi(a1), a2[0] ? atoi(a2) : 1);
+    } else if (!strcmp(cmd, "finditem")) {
+        char *t = line + 8; while (*t == ' ') t++; find_item(t);
+    } else if (!strcmp(cmd, "hostitems")) {
+        if (host) aprint("hostitems: guest only"); else pinv_request();
     } else if (!strcmp(cmd, "profile")) {
         if (!_stricmp(a1, "save")) profile_save("admin command"); else if (!_stricmp(a1, "load")) profile_load(); else aprint("profile save|load");
     } else if (!strcmp(cmd, "exec")) {
@@ -2153,6 +2333,8 @@ static void install_015(BYTE *g, int host)
          g_admin_on, g_ms_on, g_rank_on, g_prof_on, g_save_on, g_lsm_body ? "on" : "off", (void *)g_ms_save, (void *)g_ms_load,
          (void *)g_setrank, (void *)g_invitem, (void *)g_invcount, (void *)g_invadd);
     if (g_admin_on) CreateThread(NULL, 0, admin_console_thread, NULL, 0, NULL);
+    g_gui_on = GetPrivateProfileIntA("coop", "admin_gui", 1, g_ini);
+    if (g_gui_on) CreateThread(NULL, 0, admin_gui_thread, NULL, 0, NULL);
 }
 
 static void tick_015(BYTE *g, int host, int ready)
@@ -3349,7 +3531,7 @@ typedef double (__cdecl *fn_dtime)(void);
 typedef BYTE (__cdecl *fn_getpause)(void);
 typedef void (__cdecl *fn_qlist)(int);
 typedef void *(__cdecl *fn_sndfetch)(DWORD);
-static BYTE *g_tradestart_fn, *g_tradestop_fn; static int g_trade_on, g_tq;
+static BYTE *g_tradestart_fn, *g_tradestop_fn; static int g_trade_on, g_tq, g_am_host = -1;   /* 0.16.11: fixed role, not *V.mode */
 static int g_tr_npc, g_tr_nbase;
 static DWORD g_tr_t, g_tr_pend_seq, g_tr_pend_t; static int g_tr_pend_len, g_tr_tries, g_tr_busy;
 static short g_tr_base[INV_MAX][2]; static struct ext_inv g_tr_pend;
@@ -3382,12 +3564,16 @@ static void guest_trade_open(int from_host)
 static int __cdecl trade_start_c(int trader, int npc)
 {
     struct ext_inv q; DWORD now = GetTickCount();
-    if (!g_trade_on || trader <= 0 || trader >= 0x2000) return 0;
-    if (*V.mode == 3) {
+    static int logs;
+    /* 0.16.11: the guest runs dialogs with stMode set to 1 for the call (interact_tick), and the dialog's
+     * "trade" lands here inside that call - 0.16.9 looked at *V.mode, saw 1 and let the game open the
+     * guest's own empty shop. Decide by this machine's role instead. */
+    if (logs++ < 30) logf("%s: dialog trade with vendor %d (NPC %d), stMode %d now", g_am_host == 1 ? "host" : "guest", trader, npc, *V.mode);
+    if (!g_trade_on || trader <= 0 || trader >= 0x2000 || g_am_host < 0) return 0;
+    if (g_am_host) {
         if (g_guest_trade == trader) { aprint("The other player is trading with this person."); logf("host: vendor %d is trading with the guest - not opened here", trader); return 1; }
         return 0;
     }
-    if (*V.mode != 4) return 0;
     if (g_host_trade == trader) { aprint("The other player is trading with this person."); logf("guest: vendor %d is trading with the host - not opened here", trader); return 1; }
     g_tr_pending = 1; g_tr_trader = trader; g_tr_npc = npc; g_tr_t = now;
     memset(&q, 0, sizeof q); q.h.magic = SYNC_MAGIC; q.h.kind = K_INVREQ; q.h.seq = now; q.pid = trader + 0x1000; q.n = npc;
@@ -3428,7 +3614,7 @@ static void __cdecl my_tradestop(void)
 {
     int trader = host_trading(), s, nc, k, nd = 0; short cur[INV_MAX][2]; static int logs;
     ((fn_v15)g_tradestop_fn)();
-    if (*V.mode != 4 || !g_tr_open || trader != g_tr_trader) { g_tr_open = 0; return; }
+    if (g_am_host != 0 || !g_tr_open || trader != g_tr_trader) { g_tr_open = 0; return; }
     g_tr_open = 0; s = trader + 0x1000;
     if (g_tr_npc > 0 && g_tr_npc < 4096 && npc_money_ok((BYTE *)g_cl_ent[g_tr_npc])) {   /* 0.16.10: vendor cash */
         int now_m = *(int *)((BYTE *)g_cl_ent[g_tr_npc] + 0x1014C);
@@ -3514,6 +3700,7 @@ static void install_0169(BYTE *g, int host)
     BYTE *c = g + 0xA9764, *t = g + 0x15AAB; DWORD old; int ok_s = 0, ok_t = 0, ok_p = 0; void **sf;
     HMODULE v = GetModuleHandleA("vital.dll");
     g_trade_on = GetPrivateProfileIntA("coop", "sync_shops", 1, g_ini);
+    g_am_host = host ? 1 : 0;
     if (g_trade_on && c[0] == 0xE8 && c + 5 + *(int *)(c + 1) == g + 0xC9290 && g[0xC9290] == 0x56) {
         g_tradestart_fn = g + 0xC9290;
         VirtualProtect(c, 5, PAGE_EXECUTE_READWRITE, &old); *(int *)(c + 1) = (int)((BYTE *)trade_start_stub - (c + 5)); VirtualProtect(c, 5, old, &old);
@@ -3592,6 +3779,106 @@ static void host_restock_tick(void)
     day0 = *(int *)(g + 0x116D64);
     g_restock_fn();
     if (*(int *)(g + 0x116D64) != day0 && logs++ < 20) logf("host: new game day - vendors restocked");
+}
+
+/* 0.16.12 (1): money the guest pays a vendor.
+ * gameChangeAmountOfMoney(pidA, amtA, pidB, amtB) (game +0x10B90, called from Xenus.exe's shop screen through
+ * its import) returns at once unless sv_ent[] has BOTH objects. The guest's vendor is the host's copy (cl_ent
+ * only), so the guest kept its money and the vendor got none. For that call the copy is put into sv_ent. */
+typedef void (__cdecl *fn_chmoney)(int, float, int, float);
+static fn_chmoney o_chmoney;
+static void __cdecl my_chmoney(int a, float fa, int b, float fb)
+{
+    void *pa = NULL, *pb = NULL; static int logs;
+    if (!g_am_host && g_cl_ent) {
+        if (a > 0 && a < 4096 && !V.sv_ent[a] && g_cl_ent[a] && !IsBadReadPtr((void *)g_cl_ent[a], 0x940)) V.sv_ent[a] = pa = (void *)g_cl_ent[a];
+        if (b > 0 && b < 4096 && b != a && !V.sv_ent[b] && g_cl_ent[b] && !IsBadReadPtr((void *)g_cl_ent[b], 0x940)) V.sv_ent[b] = pb = (void *)g_cl_ent[b];
+    }
+    o_chmoney(a, fa, b, fb);
+    if (pa && V.sv_ent[a] == pa) V.sv_ent[a] = NULL;
+    if (pb && V.sv_ent[b] == pb) V.sv_ent[b] = NULL;
+    if (logs++ < 40) logf("%s: money %d %+.0f, %d %+.0f%s", g_am_host ? "host" : "guest", a, fa, b, fb, (pa || pb) ? " (host's copy used for the vendor)" : "");
+}
+
+/* 0.16.12 (2): items. "give SID [COUNT]" adds an item to your inventory, "finditem TEXT" looks up SIDs by name,
+ * "hostitems" asks the host for its own inventory and lists what you do not have (quest items the guest
+ * never got, e.g. given in a dialog that only ran on the host). K_PINV 20: guest -> host (n = 0) asks,
+ * host -> guest answers with its player's items. */
+#define K_PINV 20
+#define PINV_MAX 200
+#pragma pack(push, 1)
+struct ext_pinv { struct ext_hdr h; int n; short it[PINV_MAX][2]; };
+#pragma pack(pop)
+typedef void (__cdecl *fn_sidname)(int, char *);
+static fn_sidname g_sidname;
+static void sid_name(int sid, char *out)
+{
+    out[0] = 0;
+    if (!g_sidname) g_sidname = (fn_sidname)GetProcAddress(GetModuleHandleA("vital.dll"), "sidGetName");
+    if (!g_sidname) g_sidname = (fn_sidname)GetProcAddress(GetModuleHandleA("vital.dll"), "?sidGetName@@YAXHPAD@Z");
+    if (g_sidname && sid > 0 && sid < 0x2000) __try { g_sidname(sid, out); } __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; }
+    out[63] = 0;
+}
+static void pinv_request(void)
+{
+    struct ext_pinv m;
+    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_PINV; m.h.seq = GetTickCount();
+    sync_send(0, &m, (int)((BYTE *)&m.it - (BYTE *)&m));
+    aprint("hostitems: asked the host for its inventory...");
+}
+static void give_item(int sid, int cnt)
+{
+    char nm[256]; int me = V.clfocus(10);
+    if (!g_invadd || sid <= 0 || sid >= 0x2000 || cnt <= 0 || cnt > 999) { aprint("give SID [COUNT 1-999]"); return; }
+    sid_name(sid, nm);
+    if (!nm[0]) { aprint("give: no item with SID %d", sid); return; }
+    g_invadd((short)me, (short)sid, (unsigned short)cnt, 0);
+    aprint("give: %d x %d '%s' added to your inventory (pid %d)", cnt, sid, nm, me);
+}
+static void find_item(const char *txt)
+{
+    char nm[256], lo[256], key[128]; int sid, found = 0;
+    strncpy(key, txt, sizeof key - 1); key[sizeof key - 1] = 0; _strlwr(key);
+    for (sid = 1; sid < 0x2000 && found < 60; sid++) {
+        sid_name(sid, nm); if (!nm[0]) continue;
+        strcpy(lo, nm); _strlwr(lo);
+        if (!key[0] || strstr(lo, key)) { aprint("  SID %d  %s", sid, nm); found++; }
+    }
+    aprint("finditem: %d match(es)%s", found, found >= 60 ? " (first 60 shown)" : "");
+}
+static void pinv_rx(int host, BYTE *b, int n)
+{
+    struct ext_pinv *m = (struct ext_pinv *)b, r; int k, me = V.clfocus(10), miss = 0;
+    if (n < (int)((BYTE *)&m->it - b)) return;
+    if (host) {                                   /* the guest asks: send the host player's items */
+        memset(&r, 0, sizeof r); r.h.magic = SYNC_MAGIC; r.h.kind = K_PINV; r.h.seq = m->h.seq;
+        if (g_invitem) for (k = 0; k < 0x190 && r.n < PINV_MAX; k++) {
+            short sid = 0, cnt = 0; g_invitem((short)me, (short)k, &sid, &cnt);
+            if (sid > 0 && cnt > 0) { r.it[r.n][0] = sid; r.it[r.n][1] = cnt; r.n++; }
+        }
+        sync_send(1, &r, (int)((BYTE *)&r.it[r.n] - (BYTE *)&r));
+        logf("host: sent the guest a list of the host's %d inventory entries", r.n);
+        return;
+    }
+    if (m->n < 0 || m->n > PINV_MAX || n < (int)((BYTE *)&m->it[m->n] - b)) return;
+    aprint("hostitems: the host has %d kinds of items; ones you do not have:", m->n);
+    for (k = 0; k < m->n; k++) {
+        char nm[256]; int have = g_invcount ? g_invcount((short)me, m->it[k][0]) : 0;
+        if (have > 0) continue;
+        sid_name(m->it[k][0], nm);
+        aprint("  SID %d  x%d  %s", m->it[k][0], m->it[k][1], nm[0] ? nm : "?");
+        miss++;
+    }
+    aprint("hostitems: %d missing. Add one with: give SID [COUNT]", miss);
+}
+static void install_01612(BYTE *g, int host)
+{
+    void **slot = NULL;
+    if (!host && GetPrivateProfileIntA("coop", "guest_pays_vendors", 1, g_ini)) {
+        slot = find_iat(GetModuleHandleA(NULL), "game.dll", "?gameChangeAmountOfMoney@@YAXHMHM@Z");
+        if (slot) o_chmoney = (fn_chmoney)patch_iat(slot, (void *)my_chmoney);
+    }
+    logf("0.16.12: guest pays vendors %s; admin give/finditem/hostitems ready", host ? "(guest only)" : (slot ? "on" : "NOT hooked"));
 }
 
 static void __cdecl my_taxi(DWORD smid)
@@ -3850,6 +4137,7 @@ static void world_sync_tick(void)
         install_0164(g, host);
         install_0166(g, host);
         install_0169(g, host);
+        install_01612(g, host);
         if (host) hook_game_msgout(g);
     }
     ready = host || *((BYTE *)GetModuleHandleA(NULL) + 0xDE3928);
@@ -4282,7 +4570,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID r)
         sprintf(lp, "%sCoopTest", g_dir); CreateDirectoryA(lp, NULL);
         sprintf(lp, "%sCoopTest\\bp_coop_%lu.log", g_dir, GetCurrentProcessId());
         g_log = fopen(lp, "w");
-        logf("bp_coop 0.16.10 loaded, pid %lu. mode=%s host_ip=%s name=%s max_players=%d two_instances=%d",
+        logf("bp_coop 0.16.12 loaded, pid %lu. mode=%s host_ip=%s name=%s max_players=%d two_instances=%d",
              GetCurrentProcessId(), g_mode, g_ip, g_name, g_maxplayers, g_two);
         install_hooks();
         g_main_tid = GetCurrentThreadId();
