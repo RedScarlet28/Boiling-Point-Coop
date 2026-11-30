@@ -1083,6 +1083,8 @@ static void ext_recv(int host, BYTE *b, int n);
 static void dead_guest_rx(BYTE *b, int n);
 static void host_hold_rx(BYTE *b, int n);
 static void guest_apos_rx(BYTE *b, int n);
+static void guest_vpos_rx(BYTE *b, int n);
+static void tmoney_rx(int host, BYTE *b, int n);
 static void host_sleep_rx(BYTE *b, int n);
 static void sync_host_tick(BYTE *g)
 {
@@ -1980,6 +1982,8 @@ static void ext_recv(int host, BYTE *b, int n)
     } else if (h->kind == 12) { if (!host) dead_guest_rx(b, n);
     } else if (h->kind == 15) { if (host) host_hold_rx(b, n);
     } else if (h->kind == 16) { if (!host) guest_apos_rx(b, n);
+    } else if (h->kind == 18) { if (!host) guest_vpos_rx(b, n);
+    } else if (h->kind == 19) { tmoney_rx(host, b, n);
     } else if (h->kind == 17) { if (host) host_sleep_rx(b, n);
     } else if (h->kind == K_CMD && n >= (int)sizeof(struct ext_cmd)) {
         struct ext_cmd *c = (struct ext_cmd *)b; c->text[sizeof c->text - 1] = 0;
@@ -2250,6 +2254,7 @@ static int inv_same(short (*a)[2], int na, short (*b)[2], int nb)
  * qfmLock keeps the two locked pids at game +0x7F5828 / +0x7F582C (player and body, either order). */
 static BYTE **g_invq; static fn_v15 g_invnewcmd; static short *g_q5828, *g_q582c;
 static int g_guest_hold, g_host_hold; static DWORD g_guest_hold_t;
+static int g_tr_open, g_tr_pending, g_tr_trader, g_guest_trade, g_host_trade;   /* 0.16.9 shops */
 static int inv_pending(int pid)
 {
     BYTE *n; int k = 0;
@@ -2297,15 +2302,29 @@ static int held_body(void)
  * 0.16.6 "put 1 ... 0 now"), or while the game still has commands queued for it */
 typedef int (__cdecl *fn_lockmid)(short pid);
 static fn_lockmid g_lockmid; static int g_busy_mid;
+static int stock_pid(int pid) { return pid >= 0x1000 && pid < 0x3000; }
+#define K_TMONEY 19
+#pragma pack(push, 1)
+struct ext_tmoney { struct ext_hdr h; int npc, money, delta; };
+#pragma pack(pop)
+static fn_v15 g_restock_fn;
+static int g_tr_money0, g_tm_pend, g_tm_tries; static DWORD g_tm_t; static struct ext_tmoney g_tm;
+static int npc_money_ok(BYTE *e) { return e && !IsBadReadPtr(e, 12) && !IsBadWritePtr(e + 0x1014C, 4) && *(DWORD *)(e + 8) != 0x706C6179; }   /* 0.16.9: a vendor's stock (trader + 0x1000) */
+static int host_trading(void);
+struct ext_inv;
 static int host_holds(int pid)
 {
     if (*V.mode != 3 || pid <= 0) return 0;
     if (held_body() == pid) return 1;
+    if (stock_pid(pid) && host_trading() == pid - 0x1000) return 1;   /* the host's own shop window has it */
     if (g_lockmid && (g_busy_mid = g_lockmid((short)pid)) != 0) return 2;
     if (inv_pending(pid)) return 3;
     return 0;
 }
 
+static int guest_trade_ack(struct ext_inv *m, int n);
+static int guest_trade_rx(struct ext_inv *m);
+static void host_send_tmoney(int npc);
 /* ---- 0.16.5: the host owns every body's items ----
  * 0.16 sent the guest's whole list and the host copied it: a list made before the host's own changes put
  * taken items back (duplicates) or deleted items the host had put in, and while the guest's search screen
@@ -2340,9 +2359,10 @@ static struct inv_watch *inv_watch_get(int pid)
 static void inv_host_rx(BYTE *b, int n)
 {
     struct ext_inv *m = (struct ext_inv *)b; static int logs; struct inv_watch *w;
-    if (n < (int)((BYTE *)&m->it - b) || m->pid <= 0 || m->pid >= 4096 || !V.sv_ent[m->pid]) return;
+    if (n < (int)((BYTE *)&m->it - b) || m->pid <= 0 || (m->pid < 4096 ? !V.sv_ent[m->pid] : !stock_pid(m->pid))) return;
     w = inv_watch_get(m->pid);
     if (m->h.kind == K_INVREQ) {
+        if (stock_pid(m->pid)) host_send_tmoney(m->n);   /* 0.16.10: the vendor's cash too */
         if (host_holds(m->pid)) return;           /* 0.16.6: locked by the host's screen; pushed when closed */
         w->n = inv_read(m->pid, w->it, INV_MAX);
         inv_host_send(m->pid, w->it, w->n);
@@ -2397,7 +2417,7 @@ static void inv_host_tick(void)
     for (i = 0; i < 8; i++) {
         struct inv_watch *w = &g_iw[i]; int nc;
         if (!w->pid) continue;
-        if (now - w->t > 240000 || !V.sv_ent[w->pid]) { w->pid = 0; continue; }
+        if (now - w->t > 240000 || (!stock_pid(w->pid) && !V.sv_ent[w->pid])) { w->pid = 0; continue; }
         if (host_holds(w->pid) == 2 && held_body() != w->pid && !inv_pending(w->pid) && g_invfetch && g_lockmid_tab) {
             /* 0.16.7: locked with nobody using it - after 10 s release it, or every change would wait forever */
             if (!w->locked_since) w->locked_since = now;
@@ -2499,6 +2519,7 @@ static void inv_guest_rx(BYTE *b, int n)
 {
     struct ext_inv *m = (struct ext_inv *)b; int k, nn = m->n, first; static int logs, alogs;
     short cur[INV_MAX][2]; int nc;
+    if (n >= (int)((BYTE *)&m->it - b) && m->h.kind == K_INVACK && guest_trade_ack(m, n)) return;   /* 0.16.9 shop */
     if (n >= (int)((BYTE *)&m->it - b) && m->h.kind == K_INVACK && nn == -1) {   /* host: body busy, keep trying */
         if (g_pend_seq && m->h.seq == g_pend_seq) { if (!g_pend_busy) logf("guest: the host has body %d open, our change #%lu waits", m->pid, g_pend_seq); g_pend_busy = 1; g_pend_tries = 0; }
         return;
@@ -2516,6 +2537,7 @@ static void inv_guest_rx(BYTE *b, int n)
         if (m->pid == g_loot_pid) { g_loot_req_t = 0; loot_request(m->pid, 0); }   /* the list may have come before this answer */
         return;
     }
+    if (m->h.kind == K_INVDATA && g_invraw && guest_trade_rx(m)) return;   /* 0.16.9: a vendor's stock we asked for */
     if (m->pid != g_loot_pid || !g_invraw) return;
     if (g_pend_seq) return;                            /* our own change is on its way; the host answers it */
     if (g_loot_settle || inv_pending(m->pid)) { g_loot_rereq = 1; return; }   /* 0.16.6: the game is still working on it */
@@ -2912,7 +2934,7 @@ static void install_0161(BYTE *g, int host)
 #define K_DEAD 12
 static int g_dead_on;
 #pragma pack(push, 1)
-struct ext_dead { struct ext_hdr h; BYTE bits[512]; int hold; };
+struct ext_dead { struct ext_hdr h; BYTE bits[512]; int hold, trade; };
 #pragma pack(pop)
 typedef BYTE (__fastcall *fn_act)(void *self, void *edx);
 static BYTE g_dead_bits[512]; static int g_dead_have, g_dead_hits; static fn_act o_act[3];
@@ -2930,7 +2952,7 @@ static void dead_guest_rx(BYTE *b, int n)
 {
     struct ext_dead *m = (struct ext_dead *)b; static int logs; int p, c = 0;
     if (n < (int)sizeof *m) return;
-    g_host_hold = m->hold;
+    g_host_hold = m->hold; g_host_trade = m->trade;
     if (!g_dead_on) return;
     if (memcmp(g_dead_bits, m->bits, sizeof g_dead_bits) || !g_dead_have) {
         memcpy(g_dead_bits, m->bits, sizeof g_dead_bits);
@@ -2952,7 +2974,7 @@ static void host_dead_tick(void)
         if (t == 0x706C6179 || !dedupe_type(t)) continue;
         if (g_dead_on && *(int *)(e + 0x938) == 0xA) m.bits[p >> 3] |= (BYTE)(1 << (p & 7));
     }
-    m.hold = held_body();
+    m.hold = held_body(); m.trade = host_trading();
     sync_send(1, &m, sizeof m);
 }
 static int hook_act(BYTE *g, int i, DWORD off, int len, const BYTE *want, void *fn)
@@ -3000,7 +3022,7 @@ static void install_0164(BYTE *g, int host)
 #define K_SLEEP 17
 #define APOS_MAX 96
 #pragma pack(push, 1)
-struct ext_hold { struct ext_hdr h; int pid; };
+struct ext_hold { struct ext_hdr h; int pid, trade; };
 struct ext_apos { struct ext_hdr h; int n; struct { short pid; float p[3]; } e[APOS_MAX]; };
 struct ext_sleep { struct ext_hdr h; float secs; };
 #pragma pack(pop)
@@ -3060,19 +3082,19 @@ static __declspec(naked) void sm_open_stub(void)
 }
 static void guest_hold_tick(void)
 {
-    static DWORD last; static int lastp; struct ext_hold m; DWORD now = GetTickCount(); int p = held_body();
+    static DWORD last; static int lastp, lastt; struct ext_hold m; DWORD now = GetTickCount(); int p = held_body(), tr = (g_tr_open || g_tr_pending) ? g_tr_trader : 0;
     if (p > 0 && (!g_cl_ent || !g_cl_ent[p] || (V.sv_ent[p] && V.sv_ent[p] != g_cl_ent[p]))) p = 0;   /* our own things are ours */
-    if (p == lastp && now - last < 1000) return;
+    if (p == lastp && tr == lastt && now - last < 1000) return;
     if (now - last < 150) return;
-    last = now; lastp = p;
-    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_HOLD; m.h.seq = now; m.pid = p;
+    last = now; lastp = p; lastt = tr;
+    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_HOLD; m.h.seq = now; m.pid = p; m.trade = tr;
     sync_send(0, &m, sizeof m);
 }
 static void host_hold_rx(BYTE *b, int n)
 {
     struct ext_hold *m = (struct ext_hold *)b; static int last, logs;
     if (n < (int)sizeof *m) return;
-    g_guest_hold = m->pid; g_guest_hold_t = GetTickCount();
+    g_guest_hold = m->pid; g_guest_hold_t = GetTickCount(); g_guest_trade = m->trade;
     if (m->pid != last && logs < 40) { logs++; logf("host: guest %s body %d", m->pid ? "has opened" : "closed", m->pid ? m->pid : last); }
     last = m->pid;
 }
@@ -3126,6 +3148,78 @@ static void guest_apos_rx(BYTE *b, int n)
     }
     (void)worst;
 }
+
+/* 0.16.9 b) The guest did not see the host's traffic driving around (the host's cars saw the guest and
+ * stopped for it). Every second the host sends where its vehicles near a guest are and which way they face
+ * (+0x2C..+0x34, the car's yaw is +0x30); a guest copy more than 5 m off is moved and turned there, and the
+ * guest logs host vehicles it has no copy of at all. */
+#define K_VPOS 18
+#define VPOS_MAX 40
+#pragma pack(push, 1)
+struct ext_vpos { struct ext_hdr h; int n; struct { short pid; DWORD type; float p[3], a[3]; } e[VPOS_MAX]; };
+#pragma pack(pop)
+static int is_vehicle_type(DWORD t)
+{
+    static const DWORD v[] = { 'ecar','ehel','epln','eshp','etnk','ntnk','ecrt','taxi' }; int i;
+    for (i = 0; i < (int)(sizeof v / sizeof *v); i++) if (t == v[i]) return 1;
+    if (!g_ischild_tried) { g_ischild_tried = 1; g_ischild = (fn_ischild)GetProcAddress(GetModuleHandleA("vital.dll"), "?pwIsTypeChildOf@@YAHHH@Z"); }
+    return g_ischild && (g_ischild((int)t, 'ecar') || g_ischild((int)t, 'ehel') || g_ischild((int)t, 'eshp'));
+}
+static void host_vpos_tick(void)
+{
+    static DWORD last; static struct ext_vpos m; DWORD now = GetTickCount(); float gp[8][3]; int ng = 0, p, k;
+    if (!g_pos_on || now - last < 1000) return;
+    last = now;
+    for (p = 1; p < 4096 && ng < 8; p++) if (is_guest_player((BYTE *)V.sv_ent[p])) abs_pos((BYTE *)V.sv_ent[p], gp[ng++]);
+    if (!ng) return;
+    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_VPOS; m.h.seq = now;
+    for (p = 1; p <= 0xC00 && m.n < VPOS_MAX; p++) {
+        BYTE *e = (BYTE *)V.sv_ent[p]; float a[3]; int near_ = 0; DWORD t;
+        if (!e || IsBadReadPtr(e, 0x940)) continue;
+        t = *(DWORD *)(e + 8);
+        if (!is_vehicle_type(t)) continue;
+        abs_pos(e, a);
+        for (k = 0; k < ng; k++) { float dx = a[0] - gp[k][0], dz = a[2] - gp[k][2]; if (dx * dx + dz * dz < 20000.0f * 20000.0f) near_ = 1; }
+        if (!near_) continue;
+        m.e[m.n].pid = (short)p; m.e[m.n].type = t;
+        for (k = 0; k < 3; k++) { m.e[m.n].p[k] = a[k]; m.e[m.n].a[k] = ((float *)(e + 0x2C))[k]; }
+        m.n++;
+    }
+    sync_send(1, &m, (int)((BYTE *)&m.e[m.n] - (BYTE *)&m));
+}
+static void guest_vpos_rx(BYTE *b, int n)
+{
+    struct ext_vpos *m = (struct ext_vpos *)b; int i, k, moved = 0, missing = 0; char nm[5];
+    static int logs, mlogs, sums; static DWORD last_sum; static int tot_moved, tot_missing, seen_missing[64], nseen;
+    if (!g_pos_on || n < (int)((BYTE *)&m->e - b) || m->n < 0 || m->n > VPOS_MAX || n < (int)((BYTE *)&m->e[m->n] - b) || !g_cl_ent) return;
+    for (i = 0; i < m->n; i++) {
+        int p = m->e[i].pid; BYTE *c; float a[3], d[3], dd;
+        if (p <= 0 || p >= 4096) continue;
+        c = (BYTE *)g_cl_ent[p];
+        if (!c || IsBadWritePtr(c, 0x940) || *(DWORD *)(c + 8) != m->e[i].type) {
+            missing++;
+            if (mlogs < 30) { int j; for (j = 0; j < nseen; j++) if (seen_missing[j] == p) break;
+                if (j == nseen) { if (nseen < 64) seen_missing[nseen++] = p; mlogs++; tname(m->e[i].type, nm);
+                    logf("cars: host vehicle %d (%s) has no copy here%s", p, nm, c ? " (that number is something else here)" : ""); } }
+            continue;
+        }
+        if (V.sv_ent[p] && V.sv_ent[p] != (void *)c) continue;
+        abs_pos(c, a);
+        d[0] = m->e[i].p[0] - a[0]; d[1] = m->e[i].p[1] - a[1]; d[2] = m->e[i].p[2] - a[2];
+        dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if (dd > 500.0f * 500.0f && dd < 1e12f) {
+            move_ent(c, d); moved++;
+            for (k = 0; k < 3; k++) if (m->e[i].a[k] > -20.0f && m->e[i].a[k] < 20.0f) ((float *)(c + 0x2C))[k] = m->e[i].a[k];
+            if (logs < 40) { logs++; tname(m->e[i].type, nm); logf("cars: host vehicle %d (%s) was %.0f units away from where the host has it - moved here", p, nm, (float)sqrt(dd)); }
+        }
+    }
+    tot_moved += moved; tot_missing += missing;
+    if (GetTickCount() - last_sum > 30000 && sums < 40) {
+        last_sum = GetTickCount(); sums++;
+        logf("cars: last 30 s: %d host vehicle positions fixed here, %d host vehicles near us missing here (this packet %d vehicles)", tot_moved, tot_missing, m->n);
+        tot_moved = tot_missing = 0;
+    }
+}
 static void host_sleep_rx(BYTE *b, int n)
 {
     struct ext_sleep *m = (struct ext_sleep *)b; BYTE *g = (BYTE *)GetModuleHandleA("game.dll");
@@ -3134,6 +3228,9 @@ static void host_sleep_rx(BYTE *b, int n)
     *(float *)(g + GT_START) += m->secs;
     logf("host: guest slept %.0f game seconds - shared clock moved forward", m->secs);
 }
+static void guest_trade_tick(void);
+static void guest_tmoney_tick(void);
+static void guest_pause_tick(void);
 static void guest_misc_tick(void)
 {
     static int slogs; DWORD now = GetTickCount();
@@ -3153,6 +3250,9 @@ static void guest_misc_tick(void)
         o_gmsgout(3, 0x806B, (void *)1, (void *)2);
         if (logs++ < 20) logf("guest: screen was black for 20 s with nothing to bring it back - faded back in");
     }
+    guest_trade_tick();
+    guest_tmoney_tick();
+    guest_pause_tick();
     guest_hold_tick();
 }
 
@@ -3231,6 +3331,267 @@ static void install_0166(BYTE *g, int host)
     logf("0.16.6: one looter per body %d/%d%s, inventory queue %d (%p), sleep %d, npc position fix %d, guest sleep moves clock %d",
          ok_q, ok_p, host ? (ok_o ? " + search screen" : " (search screen NOT guarded)") : "", ok_l, (void *)g_invq, ok_s, g_pos_on, g_sleep_share);
     logf("0.16.7: host waits while a body is still locked (lock owner %p, table %p)", (void *)g_lockmid, (void *)g_lockmid_tab);
+}
+
+/* ==== 0.16.9 =============================================================================================
+ * a) Shops on the guest sold nothing. dlgQAFinished ("trade", call +0xA9764) runs tradeStart(eax trader,
+ *    ecx npc pid): the window inventory (npc pid) is a copy of the vendor's STOCK, an inventory kept under
+ *    pid trader+0x1000. Stock is filled by tradeUpdateInventory / the save - only on the host. Now the
+ *    guest asks the host for the stock first (K_INVREQ on that pid) and opens the window when it arrives;
+ *    tradeStop (call +0x15AAB, window -> stock) sends what changed back as a numbered change (K_INVDELTA,
+ *    host takes only what is still there, the guest gives back what it could not have). One trader per
+ *    vendor at a time (host's vendor in the K_DEAD packet, the guest's in K_HOLD).
+ * b) "PAUSED" then the game quit: a dialog action fades out and pauses (stSetPause(6,0), DlgFadeDelayTime =
+ *    now + 3 s); gameNewFrame fades back in and unpauses, but not on a paused guest. The guest does it.
+ * c) Crash in vital sndFetch from t_car::clRcvMsg: the host's car carries sound numbers of the HOST's game;
+ *    game.dll's sndFetch calls are guarded and give "no sound" for a bad number. */
+typedef double (__cdecl *fn_dtime)(void);
+typedef BYTE (__cdecl *fn_getpause)(void);
+typedef void (__cdecl *fn_qlist)(int);
+typedef void *(__cdecl *fn_sndfetch)(DWORD);
+static BYTE *g_tradestart_fn, *g_tradestop_fn; static int g_trade_on, g_tq;
+static int g_tr_npc, g_tr_nbase;
+static DWORD g_tr_t, g_tr_pend_seq, g_tr_pend_t; static int g_tr_pend_len, g_tr_tries, g_tr_busy;
+static short g_tr_base[INV_MAX][2]; static struct ext_inv g_tr_pend;
+static float *g_dlgfade; static fn_dtime g_curtimeraw; static fn_getpause g_getpause; static fn_qlist g_dlgrefresh;
+static fn_sndfetch o_sndfetch; static int g_snd_bad;
+
+static int host_trading(void) { return g_game_base ? *(int *)(g_game_base + 0x7F58A8) : 0; }
+
+static void trade_call_start(int trader, int npc)
+{
+    BYTE *f = g_tradestart_fn;
+    __asm {
+        mov eax, trader
+        mov ecx, npc
+        call f
+    }
+}
+static void guest_trade_open(int from_host)
+{
+    int s = g_tr_trader + 0x1000;
+    g_tr_pending = 0;
+    if (!from_host) logf("guest: the host did not send vendor %d's stock in time - opening the shop with what we have", g_tr_trader);
+    trade_call_start(g_tr_trader, g_tr_npc);
+    g_tr_open = host_trading() == g_tr_trader;          /* tradeStart refuses if a trade is already running */
+    g_tr_nbase = inv_read(s, g_tr_base, INV_MAX);
+    g_tr_money0 = (g_tr_npc > 0 && g_tr_npc < 4096 && npc_money_ok((BYTE *)g_cl_ent[g_tr_npc])) ? *(int *)((BYTE *)g_cl_ent[g_tr_npc] + 0x1014C) : 0;
+    logf("guest: shop of vendor %d (NPC %d) opened, %d kinds of goods%s", g_tr_trader, g_tr_npc, g_tr_nbase, g_tr_open ? "" : " - the game did not open it");
+}
+/* the dialog's "trade": 1 = handled here (do not run the game's tradeStart now) */
+static int __cdecl trade_start_c(int trader, int npc)
+{
+    struct ext_inv q; DWORD now = GetTickCount();
+    if (!g_trade_on || trader <= 0 || trader >= 0x2000) return 0;
+    if (*V.mode == 3) {
+        if (g_guest_trade == trader) { aprint("The other player is trading with this person."); logf("host: vendor %d is trading with the guest - not opened here", trader); return 1; }
+        return 0;
+    }
+    if (*V.mode != 4) return 0;
+    if (g_host_trade == trader) { aprint("The other player is trading with this person."); logf("guest: vendor %d is trading with the host - not opened here", trader); return 1; }
+    g_tr_pending = 1; g_tr_trader = trader; g_tr_npc = npc; g_tr_t = now;
+    memset(&q, 0, sizeof q); q.h.magic = SYNC_MAGIC; q.h.kind = K_INVREQ; q.h.seq = now; q.pid = trader + 0x1000; q.n = npc;
+    sync_send(0, &q, (int)((BYTE *)&q.it - (BYTE *)&q));
+    logf("guest: asked the host for vendor %d's goods (NPC %d)", trader, npc);
+    return 1;
+}
+static __declspec(naked) void trade_start_stub(void)
+{
+    __asm {
+        pushad
+        push ecx
+        push eax
+        call trade_start_c
+        add esp, 8
+        mov g_tq, eax
+        popad
+        cmp g_tq, 0
+        jne skip
+        jmp dword ptr [g_tradestart_fn]
+    skip:
+        ret
+    }
+}
+/* guest: K_INVDATA for the stock we are waiting for */
+static int guest_trade_rx(struct ext_inv *m)
+{
+    int s = g_tr_trader + 0x1000, k;
+    if (!g_tr_pending || m->pid != s) return 0;
+    if (g_invdel) g_invdel((short)s);
+    if (g_invcreate) g_invcreate((short)s, m->maxw > 0 ? m->maxw : 1000.0f);
+    for (k = 0; k < m->n; k++) if (m->it[k][0] > 0 && m->it[k][1] > 0) g_invraw((short)s, m->it[k][0], (unsigned short)m->it[k][1], 0);
+    g_tr_t = GetTickCount() - 100000;                   /* opened from the tick once the adds are done */
+    return 1;
+}
+/* 0x8014 (inventory window closed) -> tradeStop: window -> stock. Guest: send what changed to the host. */
+static void __cdecl my_tradestop(void)
+{
+    int trader = host_trading(), s, nc, k, nd = 0; short cur[INV_MAX][2]; static int logs;
+    ((fn_v15)g_tradestop_fn)();
+    if (*V.mode != 4 || !g_tr_open || trader != g_tr_trader) { g_tr_open = 0; return; }
+    g_tr_open = 0; s = trader + 0x1000;
+    if (g_tr_npc > 0 && g_tr_npc < 4096 && npc_money_ok((BYTE *)g_cl_ent[g_tr_npc])) {   /* 0.16.10: vendor cash */
+        int now_m = *(int *)((BYTE *)g_cl_ent[g_tr_npc] + 0x1014C);
+        if (now_m != g_tr_money0) {
+            memset(&g_tm, 0, sizeof g_tm); g_tm.h.magic = SYNC_MAGIC; g_tm.h.kind = K_TMONEY; if (!g_dseq) g_dseq = GetTickCount(); g_tm.h.seq = ++g_dseq;
+            g_tm.npc = g_tr_npc; g_tm.money = now_m; g_tm.delta = now_m - g_tr_money0;
+            sync_send(0, &g_tm, sizeof g_tm); g_tm_pend = 1; g_tm_tries = 1; g_tm_t = GetTickCount();
+            logf("guest: vendor NPC %d money changed by %+d in the shop - sent to the host", g_tr_npc, g_tm.delta);
+        }
+    }
+    nc = inv_read(s, cur, INV_MAX);
+    if (inv_same(cur, nc, g_tr_base, g_tr_nbase)) { logf("guest: left vendor %d's shop, nothing traded", trader); return; }
+    memset(&g_tr_pend, 0, sizeof g_tr_pend); g_tr_pend.h.magic = SYNC_MAGIC; g_tr_pend.h.kind = K_INVDELTA; g_tr_pend.pid = s;
+    if (!g_dseq) g_dseq = GetTickCount();
+    g_tr_pend.h.seq = ++g_dseq;
+    for (k = 0; k < g_tr_nbase && nd < INV_MAX; k++) {
+        int d = inv_count_of(cur, nc, g_tr_base[k][0]) - g_tr_base[k][1];
+        if (d) { g_tr_pend.it[nd][0] = g_tr_base[k][0]; g_tr_pend.it[nd][1] = (short)d; nd++; }
+    }
+    for (k = 0; k < nc && nd < INV_MAX; k++)
+        if (!inv_count_of(g_tr_base, g_tr_nbase, cur[k][0])) { g_tr_pend.it[nd][0] = cur[k][0]; g_tr_pend.it[nd][1] = cur[k][1]; nd++; }
+    g_tr_pend.n = nd; g_tr_pend_len = (int)((BYTE *)&g_tr_pend.it[nd] - (BYTE *)&g_tr_pend);
+    g_tr_pend_seq = g_tr_pend.h.seq; g_tr_pend_t = GetTickCount(); g_tr_tries = 1; g_tr_busy = 0;
+    sync_send(0, &g_tr_pend, g_tr_pend_len);
+    if (logs++ < 40) logf("guest: left vendor %d's shop, %d kinds of goods changed - sent to the host (change #%lu)", trader, nd, g_tr_pend_seq);
+}
+/* guest: answer to our shop change; 1 = it was ours */
+static int guest_trade_ack(struct ext_inv *m, int n)
+{
+    BYTE *me; int mp, k, back = 0;
+    if (!g_tr_pend_seq || m->h.seq != g_tr_pend_seq) return 0;
+    if (m->n != -1 && (m->n < 0 || m->n > INV_MAX || n < (int)((BYTE *)&m->it[m->n] - (BYTE *)m))) return 1;
+    if (m->n == -1) { if (!g_tr_busy) logf("guest: the host is using vendor %d's shop, our change waits", m->pid - 0x1000); g_tr_busy = 1; g_tr_tries = 0; return 1; }
+    g_tr_pend_seq = 0;
+    me = local_player(); mp = me ? *(short *)(me + 0x14) : 0;
+    for (k = 0; k < m->n && k < INV_MAX && mp > 0 && g_invrem; k++) {
+        int have = g_invcount ? g_invcount((short)mp, m->it[k][0]) : m->it[k][1], r = m->it[k][1] < have ? m->it[k][1] : have;
+        if (r > 0) { g_invrem((short)mp, m->it[k][0], (unsigned short)r, 0); back += r; }
+    }
+    logf("guest: the host took our shop change for vendor %d%s", m->pid - 0x1000, back ? " - some goods were already sold there, given back" : "");
+    return 1;
+}
+static void guest_trade_tick(void)
+{
+    DWORD now = GetTickCount();
+    if (g_tr_pending && (!g_invq || !inv_pending(g_tr_trader + 0x1000)) && now - g_tr_t > 3000) guest_trade_open(now - g_tr_t > 50000);
+    if (g_tr_pend_seq && now - g_tr_pend_t > 700) {
+        if (g_tr_tries++ < 15) { g_tr_pend_t = now; sync_send(0, &g_tr_pend, g_tr_pend_len); }
+        else { logf("guest: the host never answered shop change #%lu", g_tr_pend_seq); g_tr_pend_seq = 0; }
+    }
+}
+/* guest: dialog fade-out + pause that nothing brings back */
+static void guest_pause_tick(void)
+{
+    static DWORD stuck_since; static int logs; BYTE p; DWORD now = GetTickCount();
+    if (!g_getpause || !g_stpause) return;
+    p = g_getpause();
+    if ((p & 0x0C) != 4) { stuck_since = 0; return; }
+    if (g_dlgfade && *g_dlgfade != 0.0f && g_curtimeraw && g_curtimeraw() > (double)*g_dlgfade + 1.0) {
+        if (o_gmsgout) o_gmsgout(3, 0x806B, (void *)1, (void *)2);
+        g_stpause(0, 0);
+        if (g_dlgrefresh) g_dlgrefresh(0);
+        *g_dlgfade = 0.0f;
+        if (logs++ < 30) logf("guest: dialog pause was not lifted by the game - faded back in and unpaused");
+        stuck_since = 0;
+        return;
+    }
+    if (g_dlgfade && *g_dlgfade == 0.0f && !(g_dlg_active && *g_dlg_active) && !g_tr_open && !g_tr_pending) {
+        if (!stuck_since) stuck_since = now;
+        else if (now - stuck_since > 8000) {
+            g_stpause(0, 0); stuck_since = 0;
+            if (logs++ < 30) logf("guest: game stayed paused (%02X) for 8 s with no dialog or shop - unpaused", p);
+        }
+    } else stuck_since = 0;
+}
+static void *__cdecl my_sndfetch(DWORD h)
+{
+    __try { return o_sndfetch(h); }
+    __except (1) { if (g_snd_bad++ < 10) logf("sound: bad sound number %lu (another machine's) - ignored", h); return NULL; }
+}
+static void install_0169(BYTE *g, int host)
+{
+    BYTE *c = g + 0xA9764, *t = g + 0x15AAB; DWORD old; int ok_s = 0, ok_t = 0, ok_p = 0; void **sf;
+    HMODULE v = GetModuleHandleA("vital.dll");
+    g_trade_on = GetPrivateProfileIntA("coop", "sync_shops", 1, g_ini);
+    if (g_trade_on && c[0] == 0xE8 && c + 5 + *(int *)(c + 1) == g + 0xC9290 && g[0xC9290] == 0x56) {
+        g_tradestart_fn = g + 0xC9290;
+        VirtualProtect(c, 5, PAGE_EXECUTE_READWRITE, &old); *(int *)(c + 1) = (int)((BYTE *)trade_start_stub - (c + 5)); VirtualProtect(c, 5, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), c, 5);
+        ok_s = 1;
+        if (!host && t[0] == 0xE8 && t + 5 + *(int *)(t + 1) == g + 0xC9320) {
+            g_tradestop_fn = g + 0xC9320;
+            VirtualProtect(t, 5, PAGE_EXECUTE_READWRITE, &old); *(int *)(t + 1) = (int)((BYTE *)my_tradestop - (t + 5)); VirtualProtect(t, 5, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), t, 5);
+            ok_t = 1;
+        }
+    }
+    if (!host) {
+        g_curtimeraw = (fn_dtime)GetProcAddress(v, "?GetCurTimeRaw@@YANXZ");
+        g_getpause = (fn_getpause)GetProcAddress(v, "?stGetPause@@YAEXZ");
+        if (g[0x13100] == 0xD9 && g[0x13101] == 0x05 && g[0x1314F] == 0xE8 && *(DWORD *)(g + 0x13115) == *(DWORD *)(g + 0x13102)) {
+            g_dlgfade = *(float **)(g + 0x13102);
+            g_dlgrefresh = (fn_qlist)(g + 0x13154 + *(int *)(g + 0x13150));
+            ok_p = 1;
+        }
+    }
+    if (host && GetPrivateProfileIntA("coop", "host_restock_vendors", 1, g_ini) && g[0xCA080] == 0xA1 && *(DWORD *)(g + 0xCA081) == (DWORD)(g + 0x7F58A8))
+        g_restock_fn = (fn_v15)(g + 0xCA080);
+    sf = find_iat((HMODULE)g, "vital.dll", "?sndFetch@@YAPAUsndTrack@@K@Z");
+    if (sf) o_sndfetch = (fn_sndfetch)patch_iat(sf, (void *)my_sndfetch);
+    logf("0.16.9: shops synced %d%s, dialog pause fix %d, sound guard %d", ok_s, host ? "" : (ok_t ? " (+ shop close)" : " (shop close NOT hooked)"), ok_p, sf != NULL);
+    logf("0.16.10: vendor money synced, host restocks vendors %s", host ? (g_restock_fn ? "on" : "OFF") : "(host only)");
+}
+
+/* 0.16.10: vendor money and restocking (K_TMONEY / ext_tmoney / npc_money_ok are declared further up).
+ * - A vendor's cash is on the vendor NPC (+0x1014C, set by t_npc::AdjustNewParams from tradeGetMoney when it
+ *   spawns). The guest's copy of a host vendor never gets it, so it could not pay. The host now sends the
+ *   vendor's cash with the stock (K_TMONEY 19); when the guest leaves the shop, the change goes back.
+ * - Restocking (tradeUpdateInventory +0xCA080, once per game day for every vendor) sits in the gameNewFrame
+ *   block that only runs in stMode 1/2, so nobody restocked in co-op. The host runs it now. */
+/* host: the guest asked for a vendor's stock; n of the request = the vendor NPC */
+static void host_send_tmoney(int npc)
+{
+    BYTE *e; struct ext_tmoney m;
+    if (npc <= 0 || npc >= 4096 || !npc_money_ok(e = (BYTE *)V.sv_ent[npc])) return;
+    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_TMONEY; m.h.seq = GetTickCount(); m.npc = npc; m.money = *(int *)(e + 0x1014C);
+    sync_send(1, &m, sizeof m);
+}
+static void tmoney_rx(int host, BYTE *b, int n)
+{
+    struct ext_tmoney *m = (struct ext_tmoney *)b; BYTE *e; static DWORD last_seq; static int logs;
+    if (n < (int)sizeof *m || m->npc <= 0 || m->npc >= 4096) return;
+    if (!host) {
+        e = (BYTE *)g_cl_ent[m->npc];
+        if (m->delta == 0 && npc_money_ok(e)) {
+            *(int *)(e + 0x1014C) = m->money;
+            if (logs++ < 30) logf("guest: vendor NPC %d has %d money (from the host)", m->npc, m->money);
+        }
+        return;
+    }
+    if (m->h.seq == last_seq) return;                    /* a resend */
+    last_seq = m->h.seq;
+    e = (BYTE *)V.sv_ent[m->npc];
+    if (!npc_money_ok(e)) return;
+    *(int *)(e + 0x1014C) += m->delta;
+    if (logs++ < 30) logf("host: guest traded with vendor NPC %d - its money %+d, now %d", m->npc, m->delta, *(int *)(e + 0x1014C));
+}
+static void guest_tmoney_tick(void)
+{
+    if (g_tm_pend && GetTickCount() - g_tm_t > 400) {
+        g_tm_t = GetTickCount();
+        sync_send(0, &g_tm, sizeof g_tm);
+        if (++g_tm_tries >= 4) g_tm_pend = 0;              /* the host ignores repeats */
+    }
+}
+static void host_restock_tick(void)
+{
+    static DWORD last; static int logs; BYTE *g = g_game_base; int day0;
+    if (!g_restock_fn || !g || GetTickCount() - last < 1000) return;
+    last = GetTickCount();
+    day0 = *(int *)(g + 0x116D64);
+    g_restock_fn();
+    if (*(int *)(g + 0x116D64) != day0 && logs++ < 20) logf("host: new game day - vendors restocked");
 }
 
 static void __cdecl my_taxi(DWORD smid)
@@ -3488,6 +3849,7 @@ static void world_sync_tick(void)
         install_0161(g, host);
         install_0164(g, host);
         install_0166(g, host);
+        install_0169(g, host);
         if (host) hook_game_msgout(g);
     }
     ready = host || *((BYTE *)GetModuleHandleA(NULL) + 0xDE3928);
@@ -3507,7 +3869,7 @@ static void world_sync_tick(void)
     tick_015(g, host, ready);
     if (!host && ready) interact_tick();
     if (host && ready && g_sens_on) host_guest_ai_tick();
-    if (host && ready && g_sync != INVALID_SOCKET) { host_dead_tick(); host_apos_tick(); }
+    if (host && ready && g_sync != INVALID_SOCKET) { host_dead_tick(); host_apos_tick(); host_vpos_tick(); host_restock_tick(); }
     if (!host && ready && g_sync != INVALID_SOCKET) guest_misc_tick();
     if (host && ready && g_sync != INVALID_SOCKET) inv_host_tick();
     if (!host && ready && g_sync != INVALID_SOCKET) guest_have_tick();
@@ -3920,7 +4282,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID r)
         sprintf(lp, "%sCoopTest", g_dir); CreateDirectoryA(lp, NULL);
         sprintf(lp, "%sCoopTest\\bp_coop_%lu.log", g_dir, GetCurrentProcessId());
         g_log = fopen(lp, "w");
-        logf("bp_coop 0.16.8 loaded, pid %lu. mode=%s host_ip=%s name=%s max_players=%d two_instances=%d",
+        logf("bp_coop 0.16.10 loaded, pid %lu. mode=%s host_ip=%s name=%s max_players=%d two_instances=%d",
              GetCurrentProcessId(), g_mode, g_ip, g_name, g_maxplayers, g_two);
         install_hooks();
         g_main_tid = GetCurrentThreadId();

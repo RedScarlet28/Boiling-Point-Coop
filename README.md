@@ -32,6 +32,7 @@ The mod is a single proxy `dinput.dll` (written in C) placed in the game folder,
 | Guest looting the host's bodies, picking up items | 🧪 new (0.16) — one player per body at a time; still being tested |
 | Dead NPCs show "search body" on the guest | 🧪 new (0.16.4) |
 | Sleeping (motel) on the guest | 🧪 new (0.16.6) — moves the shared clock for both |
+| Shops for the guest (goods, vendor money, daily restock) | 🧪 new (0.16.9–0.16.10) — one trader per vendor at a time |
 | Admin console (teleport, bring, goto, money, time, scripts) | 🧪 new |
 | Guest using the host's cars | ❌ guest walks through them, cannot drive them |
 | Guest-only quest progress (dialogs, item pickups) reaching the host | ❌ |
