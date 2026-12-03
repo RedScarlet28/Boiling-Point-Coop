@@ -11,6 +11,9 @@ people can play **the campaign together**: one player hosts their world, the oth
 The mod is a single proxy `dinput.dll` (written in C) placed in the game folder, configured by
 `bp_coop.ini`. It does not change any game files.
 
+**Current version: 0.16.23 alpha** (guest drives cars, admin spawner and world map, frame limiter,
+shared quest rewards, tougher enemies with more players, crash fixes).
+
 ## What works (so far)
 
 | Area | State |
@@ -34,7 +37,11 @@ The mod is a single proxy `dinput.dll` (written in C) placed in the game folder,
 | Sleeping (motel) on the guest | 🧪 new (0.16.6) — moves the shared clock for both |
 | Shops for the guest (goods, paying, vendor money, daily restock) | 🧪 new (0.16.9–0.16.12) — one trader per vendor at a time |
 | Admin console + admin menu window (teleport, bring, goto, money, time, rank, skills, give items, scripts) | 🧪 new (menu 0.16.12) |
-| Guest using the host's cars | ❌ guest walks through them, cannot drive them |
+| Guest driving the host's cars | 🧪 new (0.16.19–0.16.23) — one shared car, driven through the game's own vehicle code |
+| Quest rewards (money and items from dialogs) for every player | 🧪 new (0.16.16) |
+| Tougher enemies with more players (auto by default) | 🧪 new (0.16.14) |
+| Frame limiter and GPU wait fix (no more one CPU core at 100%) | 🧪 new (0.16.15–0.16.16) |
+| Admin menu spawner (copies of world objects, new cars) and world map | 🧪 new (0.16.18–0.16.22) |
 | Guest-only quest progress (dialogs, item pickups) reaching the host | ❌ |
 
 ## Installing
@@ -87,7 +94,9 @@ Always restart all copies together. After a session, `CoopTest\tools\results.ps1
 With `admin_gui=1` an **admin menu** window opens next to each game: a player list (go to / bring),
 teleport and unstuck, money, time, faction rank, skills, quest log, profile save/load, and an item
 browser — *Find by name* or *Items the host has and I don't* (for quest items the guest never got),
-then *Give me selected item*. The box at the bottom runs any console command.
+then *Give me selected item*. The **spawner** makes copies of objects in the world (cars are brought
+and unlocked) and the **world map** window teleports you to any cell of the 64 x 56 map grid. The box
+at the bottom runs any console command.
 
 With `admin_console=1` a text console opens as well. Type `help`:
 

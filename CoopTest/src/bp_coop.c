@@ -705,8 +705,239 @@ static void host_rate_boost(void)
 
 static int g_send_filter_on = 1;
 static void world_sync_tick(void);
+/* 0.16.15: frame limiter (ini fps_limit, 0 = off). The engine has none: in fullscreen it draws as many frames
+ * as it can, one CPU core at 100%. client_send_frame runs once per frame on host and guest; this waits there
+ * until 1/fps_limit s have passed since the last frame (1 ms timer resolution, short spin for the rest). */
+#pragma comment(lib, "winmm.lib")
+static int g_gpuwait_n;
+static void fps_limit_tick(void)
+{
+    static int lim = -1, logs, frames; static LARGE_INTEGER f, last, t0; static DWORD lastlog;
+    LARGE_INTEGER now; double want, el;
+    if (lim < 0) {
+        lim = GetPrivateProfileIntA("coop", "fps_limit", 120, g_ini);
+        if (lim > 0 && lim < 20) lim = 20;
+        QueryPerformanceFrequency(&f); QueryPerformanceCounter(&last); t0 = last; lastlog = GetTickCount();
+        if (lim > 0) timeBeginPeriod(1);
+        logf("0.16.15: frame limiter %d fps%s", lim, lim > 0 ? "" : " (off)");
+    }
+    frames++;
+    if (GetTickCount() - lastlog > 30000 && logs < 6) {     /* how fast frames really come, for checking */
+        QueryPerformanceCounter(&now);
+        logf("frame rate: %.0f fps over the last %.0f s (limit %d), GPU waits slept %d ms", frames / ((double)(now.QuadPart - t0.QuadPart) / f.QuadPart),
+             (double)(now.QuadPart - t0.QuadPart) / f.QuadPart, lim, g_gpuwait_n);
+        g_gpuwait_n = 0;
+        t0 = now; frames = 0; lastlog = GetTickCount(); logs++;
+    }
+    if (lim <= 0) return;
+    want = 1.0 / lim;
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        el = (double)(now.QuadPart - last.QuadPart) / f.QuadPart;
+        if (el >= want) break;
+        if (want - el > 0.0015) Sleep(1); else Sleep(0);
+    }
+    if (el > want * 4) last = now;                     /* a long frame (loading): do not try to catch up */
+    else last.QuadPart += (LONGLONG)(want * f.QuadPart);
+}
+/* 0.16.16: the limiter in client_send_frame only ran in the world (stMode 3/4); the main menu and loading
+ * screens still ran one core flat out. VITALENGINE::MessageLoop (verender2) is the engine's main loop: it
+ * drains window messages with PeekMessageA, then draws one frame. The PeekMessageA that finds no more
+ * messages, called from that loop, marks one frame on every screen; the limiter waits there. */
+/* 0.16.16: the real CPU burner. dx8render.dll (+0x7EE4) waits for the graphics card every frame with
+ * "while (query->GetData(&x, 4, FLUSH) == S_FALSE) ;" - a tight loop with no pause, so one core sat at 100%
+ * whenever the card was behind (vsync / fullscreen). "call [ecx+1Ch]; cmp eax,ebx; je loop" (7 bytes at
+ * +0x7EF6) becomes a call to gpu_wait: the same GetData, with Sleep(1) between tries (1 ms timer). */
+static int g_gpuwait_on; static void (WINAPI *g_psleep)(DWORD) = Sleep;
+__declspec(naked) static void gpu_wait(void)
+{
+    __asm {
+    again:
+        push dword ptr [esp + 10h]
+        push dword ptr [esp + 10h]
+        push dword ptr [esp + 10h]
+        push dword ptr [esp + 10h]
+        mov ecx, dword ptr [esp]
+        mov ecx, dword ptr [ecx]
+        call dword ptr [ecx + 1Ch]
+        cmp eax, 1
+        jne done
+        inc g_gpuwait_n
+        push 1
+        call dword ptr [g_psleep]
+        jmp again
+    done:
+        ret 10h
+    }
+}
+/* 0.16.18: dx8render's 2D triangle drawer (TPrimitiveFactory::DrawIndexedTriangles_2D, +0x9080) reads the
+ * material table (+0xB7FF0) without checking it. While a level loads the table is briefly gone, and a window
+ * message that redraws the menu then crashed the game (crash.txt: DrawIndexedTriangles_2D+0x140 from DrawBox /
+ * DrawMenu). The function now returns at once while the table is missing (it draws nothing either way). */
+static BYTE *g_dx_mat, *g_dx_tri_back; static int g_dx_tri_skips;
+__declspec(naked) static void dx_tri_guard(void)
+{
+    __asm {
+        mov eax, g_dx_mat
+        cmp dword ptr [eax], 0
+        je skip
+        sub esp, 3Ch
+        push ebx
+        push ebp
+        jmp dword ptr [g_dx_tri_back]
+    skip:
+        inc g_dx_tri_skips
+        ret 14h
+    }
+}
+/* 0.16.19: dx8render's frame pacing (TLagLimiter::LimitLag, +0x7E70) issues and polls GPU queries kept in a
+ * small ring; after a device reset during loading a slot can be empty and the game crashed reading it
+ * (crash.txt: LimitLag+0x55 at +0x7EA7, ECX=0). Both reads ("mov eax,[ebp+eax*4]; mov ecx,[eax]" at +0x7EA3
+ * and +0x7EE7) now skip an empty slot: the issue is skipped, the wait loop ends. */
+static BYTE *g_ll_back1, *g_ll_skip1, *g_ll_back2, *g_ll_skip2; static int g_ll_skips;
+__declspec(naked) static void ll_guard1(void)
+{
+    __asm {
+        mov eax, dword ptr [ebp + eax*4]
+        test eax, eax
+        jz empty
+        mov ecx, dword ptr [eax]
+        jmp dword ptr [g_ll_back1]
+    empty:
+        inc g_ll_skips
+        jmp dword ptr [g_ll_skip1]
+    }
+}
+__declspec(naked) static void ll_guard2(void)
+{
+    __asm {
+        mov eax, dword ptr [ebp + eax*4]
+        test eax, eax
+        jz empty
+        mov ecx, dword ptr [eax]
+        jmp dword ptr [g_ll_back2]
+    empty:
+        inc g_ll_skips
+        jmp dword ptr [g_ll_skip2]
+    }
+}
+static void hook_lag_limiter(BYTE *d)
+{
+    static const BYTE want[] = { 0x8B, 0x44, 0x85, 0x00, 0x8B, 0x08 }; BYTE *a1 = d + 0x7EA3, *a2 = d + 0x7EE7; DWORD old; int k;
+    if (memcmp(a1, want, 6) || memcmp(a2, want, 6) || a1[6] != 0x53 || a2[6] != 0x53) { logf("0.16.19: frame pacing guard: bytes differ, not patched"); return; }
+    g_ll_back1 = a1 + 6; g_ll_skip1 = d + 0x7EB5; g_ll_back2 = a2 + 6; g_ll_skip2 = d + 0x7EFD;
+    for (k = 0; k < 2; k++) {
+        BYTE *a = k ? a2 : a1; void *to = k ? (void *)ll_guard2 : (void *)ll_guard1;
+        VirtualProtect(a, 6, PAGE_EXECUTE_READWRITE, &old);
+        a[0] = 0xE9; *(int *)(a + 1) = (int)((BYTE *)to - (a + 5)); a[5] = 0x90;
+        VirtualProtect(a, 6, old, &old); FlushInstructionCache(GetCurrentProcess(), a, 6);
+    }
+    logf("0.16.19: frame pacing guard on (dx8render +0x7EA3/+0x7EE7 skip an empty GPU query slot)");
+}
+/* 0.16.19: a crash that the game's own crash.txt writer never saw (Salty's log just stopped). The last
+ * vectored handler logs every access violation / stack overflow with module+offset and the return addresses
+ * found on the stack (first chance: one our own __try then handles is logged too, marked as such later). */
+static void mod_of(void *a, char *out)
+{
+    MEMORY_BASIC_INFORMATION mi; char path[MAX_PATH], *n;
+    out[0] = 0;
+    if (!VirtualQuery(a, &mi, sizeof mi) || !mi.AllocationBase || !GetModuleFileNameA((HMODULE)mi.AllocationBase, path, sizeof path)) { sprintf(out, "%p", a); return; }
+    n = strrchr(path, '\\'); sprintf(out, "%s+%X", n ? n + 1 : path, (unsigned)((BYTE *)a - (BYTE *)mi.AllocationBase));
+}
+static LONG WINAPI crash_veh(EXCEPTION_POINTERS *x)
+{
+    static volatile LONG n; DWORD c = x->ExceptionRecord->ExceptionCode; char m[96], st[600]; DWORD *sp; int k, got = 0;
+    if (c < 0xC0000000 || c == 0xE06D7363) return EXCEPTION_CONTINUE_SEARCH;   /* 0.16.21: every error-class code */
+    if (InterlockedIncrement(&n) > 25) return EXCEPTION_CONTINUE_SEARCH;
+    mod_of(x->ExceptionRecord->ExceptionAddress, m); st[0] = 0;
+    if (c != EXCEPTION_STACK_OVERFLOW) {
+        sp = (DWORD *)(INT_PTR)x->ContextRecord->Esp;
+        for (k = 0; k < 400 && got < 10 && !IsBadReadPtr(sp + k, 4); k++) {
+            MEMORY_BASIC_INFORMATION mi; DWORD v = sp[k];
+            if (v < 0x10000 || !VirtualQuery((void *)(INT_PTR)v, &mi, sizeof mi) || !(mi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE | PAGE_EXECUTE_READWRITE)) || mi.Type != MEM_IMAGE) continue;
+            { char r[96]; mod_of((void *)(INT_PTR)v, r); if (strlen(st) + strlen(r) < sizeof st - 2) { strcat(st, " "); strcat(st, r); got++; } }
+        }
+    }
+    logf("EXCEPTION %08X at %s (thread %lu, %s %p, ecx %08lX eax %08lX) stack:%s", c, m, GetCurrentThreadId(),
+         x->ExceptionRecord->NumberParameters > 1 ? (x->ExceptionRecord->ExceptionInformation[0] ? "write" : "read") : "-",
+         x->ExceptionRecord->NumberParameters > 1 ? (void *)x->ExceptionRecord->ExceptionInformation[1] : NULL,
+         x->ContextRecord->Ecx, x->ContextRecord->Eax, st);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void hook_dx_tri(BYTE *d)
+{
+    static const BYTE want[] = { 0x83, 0xEC, 0x3C, 0x53, 0x55, 0x56, 0x8B, 0x74, 0x24, 0x5C };
+    BYTE *at = d + 0x9080; DWORD old;
+    if (memcmp(at, want, sizeof want) || memcmp(d + 0x909D, "\x8B\x0D", 2) || *(BYTE **)(d + 0x909F) != d + 0xB7FF0) { logf("0.16.18: menu draw guard: bytes differ, not patched"); return; }
+    g_dx_mat = d + 0xB7FF0; g_dx_tri_back = at + 5;
+    VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &old);
+    at[0] = 0xE9; *(int *)(at + 1) = (int)((BYTE *)dx_tri_guard - (at + 5));
+    VirtualProtect(at, 5, old, &old); FlushInstructionCache(GetCurrentProcess(), at, 5);
+    logf("0.16.18: menu draw guard on (dx8render +0x9080 skips drawing while the material table is missing)");
+}
+static void hook_gpu_wait(void)
+{
+    static const BYTE want[] = { 0xFF, 0x51, 0x1C, 0x3B, 0xC3, 0x74, 0xE7 };
+    static int tried; BYTE *d = (BYTE *)GetModuleHandleA("DX8RENDER.DLL"), *at; DWORD old;
+    if (g_gpuwait_on || !d || tried) return;
+    tried = 1;
+    if (GetPrivateProfileIntA("coop", "guard_menu_draw", 1, g_ini)) { hook_dx_tri(d); hook_lag_limiter(d); }
+    if (GetPrivateProfileIntA("coop", "log_exceptions", 1, g_ini)) { AddVectoredExceptionHandler(0, crash_veh); logf("0.16.19: exceptions are logged"); }
+    if (!GetPrivateProfileIntA("coop", "gpu_wait_sleep", 1, g_ini)) { logf("0.16.16: GPU wait fix off (gpu_wait_sleep=0)"); return; }
+    at = d + 0x7EF6;
+    if (memcmp(at, want, sizeof want)) { logf("0.16.16: GPU wait loop bytes differ, not patched"); return; }
+    timeBeginPeriod(1);
+    VirtualProtect(at, 7, PAGE_EXECUTE_READWRITE, &old);
+    at[0] = 0xE8; *(int *)(at + 1) = (int)((BYTE *)gpu_wait - (at + 5)); at[5] = 0x90; at[6] = 0x90;
+    VirtualProtect(at, 7, old, &old); FlushInstructionCache(GetCurrentProcess(), at, 7);
+    g_gpuwait_on = 1;
+    logf("0.16.16: GPU wait loop sleeps instead of spinning (dx8render +0x7EF6)");
+}
+typedef BOOL (WINAPI *fn_peekmsg)(LPMSG, HWND, UINT, UINT, UINT);
+static fn_peekmsg o_peekmsg; static BYTE *g_ml_lo, *g_ml_hi; static int g_peek_on;
+/* 0.16.18 TEST ONLY (off by default): test_autoload_slot=N loads Save\saveNN.bin by itself ~8 s after the
+ * menu is up (Xenus LoadGame, the same call the Load menu makes) - for testing without anyone clicking. */
+static void test_autoload(void)
+{
+    static int slot = -2; static DWORD t0;
+    if (slot == -2) { char md[16]; slot = GetPrivateProfileIntA("coop", "test_autoload_slot", -1, g_ini); t0 = GetTickCount();
+        GetPrivateProfileStringA("coop", "mode", "", md, sizeof md, g_ini); if (_stricmp(md, "host")) slot = -1; }   /* host only */
+    if (slot < 0 || GetTickCount() - t0 < 25000) return;
+    {   typedef void (__cdecl *fn_lgc)(const char *, const char *); static char sv[64], mp[64];
+        fn_lgc lg = (fn_lgc)GetProcAddress(GetModuleHandleA(NULL), "?LoadGameChecked@@YAXPBD0@Z");
+        sprintf(sv, "Save\\save%.2d.bin", slot); sprintf(mp, "Save\\map%.2d.bin", slot);
+        logf("TEST: test_autoload_slot=%d - loading %s by itself", slot, sv);
+        slot = -1;
+        if (lg) lg(sv, mp); }
+}
+static BOOL WINAPI my_peekmsg(LPMSG m, HWND h, UINT a, UINT b, UINT r)
+{
+    BOOL x = o_peekmsg(m, h, a, b, r);
+    if (!x) { BYTE *ra = (BYTE *)_ReturnAddress(); if (ra >= g_ml_lo && ra < g_ml_hi) { if (!g_gpuwait_on) hook_gpu_wait(); fps_limit_tick(); test_autoload(); } }
+    return x;
+}
+static void hook_frame_limiter(void)
+{
+    HMODULE vr = GetModuleHandleA("verender2.dll"); void **slot; BYTE *ml;
+    if (g_peek_on || !vr) return;
+    ml = (BYTE *)GetProcAddress(vr, "?MessageLoop@VITALENGINE@@YIXXZ");
+    if (!ml) {                                        /* not exported: its known place, checked by its first bytes */
+        static const BYTE want[] = { 0x83, 0xEC, 0x1C, 0x33, 0xC9, 0x89, 0x0C, 0x24 };
+        BYTE *c = (BYTE *)vr + 0xCB60;
+        if (!memcmp(c, want, sizeof want) && *(void ***)(c + 0x31) != NULL) ml = c;
+    }
+    slot = find_iat(vr, "USER32.dll", "PeekMessageA");
+    if (!slot) slot = find_iat(vr, "user32.dll", "PeekMessageA");
+    static int failed; if (!ml || !slot) { if (failed++) return; logf("0.16.16: frame limiter hook not found (MessageLoop %p, PeekMessageA slot %p) - world only", (void *)ml, (void *)slot); return; }
+    g_ml_lo = ml; g_ml_hi = ml + 0x98;
+    o_peekmsg = (fn_peekmsg)patch_iat(slot, (void *)my_peekmsg);
+    g_peek_on = 1;
+    logf("0.16.16: frame limiter on every screen (engine message loop)");
+}
 static void __cdecl client_send_frame(void)
 {
+    if (!g_peek_on) hook_frame_limiter();
+    if (!g_peek_on && vital_load() && (*V.mode == 3 || *V.mode == 4)) fps_limit_tick();
     if (vital_load() && (*V.mode == 3 || *V.mode == 4)) world_sync_tick();
     if (vital_load() && *V.mode == 3) { host_world_ready(); host_rate_boost(); o_sndframe(); return; }
     if (vital_load() && *V.mode == 4) client_world_ready();
@@ -785,6 +1016,7 @@ static void hook_loadgame_to_newgame(void)
 }
 
 static void hook_map_npcs(HMODULE game);
+static void hook_traffic_global(BYTE *g); static void hook_car_driver_guard(BYTE *g);
 static void install_hooks(void)
 {
     static int bind_done, lsm_done;
@@ -823,8 +1055,11 @@ static void install_hooks(void)
             }
             if (!_stricmp(g_mode, "join") && GetPrivateProfileIntA("coop", "client_block_creates", 0, g_ini))
                 hook_client_creates(game);
-            if (!_stricmp(g_mode, "join") && GetPrivateProfileIntA("coop", "client_skip_map_npcs", 1, g_ini))
-                hook_map_npcs(game);
+            if ((!_stricmp(g_mode, "join") && GetPrivateProfileIntA("coop", "client_skip_map_npcs", 1, g_ini)) ||
+                (!_stricmp(g_mode, "host") && GetPrivateProfileIntA("coop", "spawn_menu", 1, g_ini)))
+                hook_map_npcs(game);   /* 0.16.18: also records spawn templates (host and guest) */
+            if (!_stricmp(g_mode, "host")) hook_traffic_global((BYTE *)game);   /* 0.16.21 */
+            hook_car_driver_guard((BYTE *)game);                                 /* 0.16.23, both sides */
             if (!_stricmp(g_mode, "join")) {
                 g_send_filter_on = GetPrivateProfileIntA("coop", "client_send_filter", 1, g_ini);
                 g_world_ready_on = GetPrivateProfileIntA("coop", "client_world_ready", 1, g_ini);
@@ -1086,6 +1321,10 @@ static void guest_apos_rx(BYTE *b, int n);
 static void guest_vpos_rx(BYTE *b, int n);
 static void tmoney_rx(int host, BYTE *b, int n);
 static void pinv_rx(int host, BYTE *b, int n);
+static void reward_rx(int host, BYTE *b, int n);
+static void carx_rx(int host, BYTE *b, int n); static void spawn_rx(BYTE *b, int n);
+static void host_ncar_rx(BYTE *b, int n); static void guest_ncar_rx(BYTE *b, int n); static void host_carin_rx(BYTE *b, int n);
+static void host_carin_tick(void); static void guest_drive_tick(void); static void install_ncar_guest(BYTE *g);
 static void host_sleep_rx(BYTE *b, int n);
 static void sync_host_tick(BYTE *g)
 {
@@ -1191,9 +1430,12 @@ typedef void (__cdecl *fn_mapcreate)(int sm, BYTE *buf);
 typedef long (__cdecl *fn_buftype2)(BYTE *);
 static fn_mapcreate o_mapcreate; static fn_buftype2 g_buftype2; static BYTE *g_map_ret1, *g_map_ret2; static int *g_mapmode;
 static int g_map_skipped, g_map_skip_logs; static DWORD g_map_skip_type[24]; static int g_map_skip_n[24], g_map_skip_types;
+static int is_vehicle_type(DWORD t);
+static void spawn_record(int sm, BYTE *buf);
 static void __cdecl my_mapcreate(int sm, BYTE *buf)
 {
     BYTE *ra = (BYTE *)_ReturnAddress();
+    spawn_record(sm, buf);
     if (g_mapmode && *g_mapmode == 4 && (ra == g_map_ret1 || ra == g_map_ret2) && buf && g_buftype2) {
         DWORD t = (DWORD)g_buftype2(buf); int k;
         if (dedupe_type(t)) {
@@ -1213,6 +1455,92 @@ static void __cdecl my_mapcreate(int sm, BYTE *buf)
     }
     o_mapcreate(sm, buf);
 }
+/* 0.16.21/22: the host's own spawners make their objects with EN_GetFreePID(1) = a LOCAL pid (0xC01..0xFFE),
+ * and local entities are never sent to other machines: traffic cars (carNewFrame - only their drivers were
+ * global, so guests got a hidden driver in an invisible car), wandering NPCs (ramblerNewFrame), roadside
+ * encounters (pbNewFrame), patrols (patrolNewFrame), jaguars, random bodies (ftmSpawn). Each of those
+ * "call [EN_GetFreePID]" now calls host_spawn_pid(): a GLOBAL pid (sent to guests), remembered with its type
+ * so a host save leaves these temporary objects out (they never were in saves - the game re-spawns them). */
+typedef long (__cdecl *fn_getpid1)(int);
+static fn_getpid1 g_real_getpid; static int g_traffic_global;
+static DWORD g_spawn_type[0xC01];                      /* pid -> type it was made for (0 = not ours) */
+static int g_spawn_counts[8];
+struct spawn_site { DWORD rva; DWORD type; const char *what; };
+static const struct spawn_site g_spawn_sites[] = {
+    { 0xA82F1, 'ecar', "traffic cars" }, { 0xC162B, 'enpc', "wandering NPCs" }, { 0xBEC96, 'enpc', "roadside encounters" },
+    { 0xBF702, 'mhtm', "patrols" }, { 0xB2D74, 'mjgr', "jaguars" }, { 0xAF51B, 'body', "random bodies" } };
+static BYTE g_spawn_stub[6][16];
+static long __cdecl host_spawn_pid(int site, int type_arg)
+{
+    long p; (void)type_arg;
+    p = g_real_getpid ? g_real_getpid(2) : 0;
+    if (p > 0 && p <= 0xC00 && site >= 0 && site < 6) { g_spawn_type[p] = g_spawn_sites[site].type; g_spawn_counts[site]++; }
+    return p;
+}
+/* 0.16.23: t_car::svRcvMsg (frame message) puts the driver on the seat every frame and writes the DRIVER's
+ * rigid body (+0x928)+0xFC (game +0x2CB8E). On the host the guest's player has no rigid body (its PC simulates
+ * it), so a guest driving a host car crashed the host at +0x2CB99 (crash.txt). No rigid body -> skip that write. */
+static BYTE *g_drv_back, *g_drv_skip;
+__declspec(naked) static void car_driver_guard(void)
+{
+    __asm {
+        mov eax, dword ptr [esi + 928h]
+        test eax, eax
+        jz norb
+        jmp dword ptr [g_drv_back]
+    norb:
+        fstp st(0)
+        jmp dword ptr [g_drv_skip]
+    }
+}
+static void hook_car_driver_guard(BYTE *g)
+{
+    static const BYTE want[] = { 0x8B, 0x86, 0x28, 0x09, 0x00, 0x00, 0x05, 0xFC, 0x00, 0x00, 0x00, 0xD9, 0x18 };
+    BYTE *a = g + 0x2CB8E; DWORD old;
+    if (memcmp(a, want, sizeof want)) { logf("car driver guard: bytes differ, not patched"); return; }
+    g_drv_back = a + 6; g_drv_skip = g + 0x2CBA9;
+    VirtualProtect(a, 6, PAGE_EXECUTE_READWRITE, &old);
+    a[0] = 0xE9; *(int *)(a + 1) = (int)((BYTE *)car_driver_guard - (a + 5)); a[5] = 0x90;
+    VirtualProtect(a, 6, old, &old); FlushInstructionCache(GetCurrentProcess(), a, 6);
+    logf("0.16.23: car driver guard on (a driver without a rigid body - a guest's player - no longer crashes the car code)");
+}
+static void hook_traffic_global(BYTE *g)
+{
+    HMODULE v = GetModuleHandleA("vital.dll"); int i, done = 0; DWORD old;
+    if (!GetPrivateProfileIntA("coop", "host_traffic_global", 1, g_ini)) return;
+    g_real_getpid = (fn_getpid1)GetProcAddress(v, "EN_GetFreePID");
+    if (!g_real_getpid) g_real_getpid = (fn_getpid1)GetProcAddress(v, "?EN_GetFreePID@@YAJH@Z");
+    if (!g_real_getpid) { logf("host: spawner pid patch: EN_GetFreePID not found"); return; }
+    VirtualProtect(g_spawn_stub, sizeof g_spawn_stub, PAGE_EXECUTE_READWRITE, &old);
+    for (i = 0; i < 6; i++) {
+        BYTE *a = g + g_spawn_sites[i].rva, *st = g_spawn_stub[i];
+        void **imp; if (a[0] != 0xFF || a[1] != 0x15) { logf("host: spawner pid patch: %s bytes differ, skipped", g_spawn_sites[i].what); continue; }
+        imp = *(void ***)(a + 2); if (IsBadReadPtr(imp, 4) || *imp != (void *)g_real_getpid) { logf("host: spawner pid patch: %s is not EN_GetFreePID, skipped", g_spawn_sites[i].what); continue; }
+        /* stub: push site; call host_spawn_pid; add esp,4; ret   (the caller's own "push 1" stays its argument) */
+        st[0] = 0x6A; st[1] = (BYTE)i;
+        st[2] = 0xE8; *(int *)(st + 3) = (int)((BYTE *)host_spawn_pid - (st + 7));
+        st[7] = 0x83; st[8] = 0xC4; st[9] = 0x04; st[10] = 0xC3;
+        VirtualProtect(a, 6, PAGE_EXECUTE_READWRITE, &old);
+        a[0] = 0xE8; *(int *)(a + 1) = (int)(st - (a + 5)); a[5] = 0x90;
+        VirtualProtect(a, 6, old, &old); FlushInstructionCache(GetCurrentProcess(), a, 6);
+        done++;
+    }
+    g_traffic_global = done > 0;
+    logf("host: %d of 6 spawners (traffic, wandering NPCs, encounters, patrols, jaguars, bodies) now make global pids - guests see them", done);
+}
+/* objects made by those spawners that still exist (left out of host saves) */
+static int traffic_pids(short *out, int max)
+{
+    int p, n = 0;
+    if (!g_traffic_global) return 0;
+    for (p = 1; p <= 0xC00 && n < max; p++) {
+        BYTE *e = (BYTE *)V.sv_ent[p];
+        if (!g_spawn_type[p]) continue;
+        if (!e || IsBadReadPtr(e, 12) || *(DWORD *)(e + 8) != g_spawn_type[p]) { if (!e) g_spawn_type[p] = 0; continue; }
+        out[n++] = (short)p;
+    }
+    return n;
+}
 static void hook_map_npcs(HMODULE game)
 {
     BYTE *g = (BYTE *)game; void **slot = find_iat(game, "vital.dll", "?stCreateEntity@@YAXHPAE@Z");
@@ -1222,7 +1550,7 @@ static void hook_map_npcs(HMODULE game)
         *(void ***)(g + 0xB6532) != slot || *(void ***)(g + 0xB6FFE) != slot) { logf("guest: map actor filter NOT installed (bytes differ)"); return; }
     g_map_ret1 = g + 0xB6536; g_map_ret2 = g + 0xB7002;
     o_mapcreate = (fn_mapcreate)patch_iat(slot, (void *)my_mapcreate);
-    logf("guest: map actor filter on (our own map NPCs/animals/bodies are not created; the host's are shown)");
+    logf("%s", *g_mapmode == 3 || !_stricmp(g_mode, "host") ? "host: map create hook on (spawn templates)" : "guest: map actor filter on (our own map NPCs/animals/bodies are not created; the host's are shown)");
 }
 
 /* guest, every 2 s once in-game: remove our own networked copies of NPCs/animals/bodies/vehicles when the host
@@ -1509,33 +1837,78 @@ static void __cdecl my_shotobj(int pid32, void *bullet, void *hp)
  * player counts as a local player, and target health (+0x1F4) is logged before/after. ---- */
 typedef void (__cdecl *fn_bmshot)(int, int, void *, int, int, int, int, int);
 static fn_bmshot o_bmshot;
+/* 0.16.13 host: co-op difficulty - tougher enemies. Human NPCs (t_npc 'enpc', t_mhitman 'mhtm') keep their health
+ * as a float at +0x934 (1 = full); each hit adds a fixed amount per body part (t_npc::shot +0x59D10: head -2,
+ * torso about -0.3..-0.7) and they die at 0. For a player's hit the health is multiplied by the toughness
+ * before the game applies the hit and divided after, so the hit does 1/toughness of its damage. A hit that
+ * kills with the multiplied health also kills here (head shots stay instant). ini enemy_toughness:
+ * 0 = auto (1 + 0.5 per extra player), 1 = off, or a fixed multiplier. */
+static float g_tough_ini = -1.0f, g_tough_set = -1.0f;   /* g_tough_set: admin override, <0 = use the ini */
+static float coop_players(void)
+{
+    int i, n = 1; DWORD now = GetTickCount();
+    for (i = 0; i < 8; i++) if (g_guest_seen[i] && now - g_guest_seen[i] < 15000) n++;
+    return (float)n;
+}
+static float tough_mult(void)
+{
+    float t = g_tough_set >= 0 ? g_tough_set : g_tough_ini;
+    if (t <= 0) t = 1.0f + 0.5f * (coop_players() - 1.0f);
+    if (t < 0.1f) t = 0.1f; if (t > 20.0f) t = 20.0f;
+    return t;
+}
+static int tough_target(BYTE *e)
+{
+    DWORD t;
+    if (!e || IsBadReadPtr(e, 0x940)) return 0;
+    t = *(DWORD *)(e + 8);
+    return (t == 'enpc' || t == 'mhtm') && *(int *)(e + 0x938) != 0xA && *(float *)(e + 0x934) > 0;
+}
 static void __cdecl my_bmshot(int shooter, int target, void *org, int a3, int a4, int a5, int a6, int a7)
 {
     static int logged; int s = (short)shooter, t = (short)target, own = -1;
     BYTE *se = (s > 0 && s < 4096) ? (BYTE *)V.sv_ent[s] : NULL, *te = (t > 0 && t < 4096) ? (BYTE *)V.sv_ent[t] : NULL;
     float h0 = -1, h1 = -1; char sn[5] = "-", tn[5] = "-";
     if (se && !IsBadReadPtr(se, 0x1a8)) { tname(*(DWORD *)(se + 8), sn); own = *(int *)(se + 0x1a4); }
-    if (te && !IsBadReadPtr(te, 0x1f8)) { tname(*(DWORD *)(te + 8), tn); h0 = *(float *)(te + 0x1f4); }
+    if (te && !IsBadReadPtr(te, 0x940)) { tname(*(DWORD *)(te + 8), tn); h0 = *(float *)(te + 0x934); }
     if (se && own > 0 && is_play(se)) *(int *)(se + 0x1a4) = 0;
-    o_bmshot(shooter, target, org, a3, a4, a5, a6, a7);
+    {   float m = (is_play(se) && tough_target(te)) ? tough_mult() : 1.0f, hb = 0, ha = 0; static int tlogs;
+        if (m != 1.0f) { hb = *(float *)(te + 0x934); *(float *)(te + 0x934) = hb * m; }
+        o_bmshot(shooter, target, org, a3, a4, a5, a6, a7);
+        if (m != 1.0f && te == (BYTE *)V.sv_ent[t] && !IsBadReadPtr(te, 0x940)) {
+            ha = *(float *)(te + 0x934);
+            if (ha > 0) *(float *)(te + 0x934) = ha / m;
+            if (tlogs++ < 25) logf("host: toughness x%.2f: player %d hit %s %d, health %.2f -> %.2f%s", m, s, tn, t, hb,
+                                   ha > 0 ? ha / m : ha, ha > 0 ? "" : " (killed)");
+        }
+    }
     if (se && own > 0 && is_play(se)) *(int *)(se + 0x1a4) = own;
     te = (t > 0 && t < 4096) ? (BYTE *)V.sv_ent[t] : NULL;
-    if (te && !IsBadReadPtr(te, 0x1f8)) h1 = *(float *)(te + 0x1f4);
+    if (te && !IsBadReadPtr(te, 0x940)) h1 = *(float *)(te + 0x934);
     if (logged++ < 30) logf("host: guest hit: shooter %d %s (owner %d) -> target %d %s, health %.1f -> %.1f, weapon %d", s, sn, own, t, tn, h0, h1, a4);
 }
 
 typedef void (__cdecl *fn_vehuse)(int veh, DWORD a, int b, int c);
-static void __cdecl my_vehuse(int veh32, DWORD a, int b, int c)
+static int g_mycar_used;
+static void car_borrow(int pid);
+static int ncar_on(void); static int is_host_car(int c); static void ncar_request(int car, int cmd);
+/* VehicleUse(user, car, cmd, flag): user = the player, car = the vehicle (0.16.19: the old names were swapped) */
+static void __cdecl my_vehuse(int user32, DWORD car32, int cmd, int flag)
 {
-    static int logged; int veh = (short)veh32;
+    static int logged; int car = (short)car32;
     fn_vehuse o = (fn_vehuse)g_vehuse_tramp;
-    if (*V.mode == 4 && veh > 0 && veh < 4096 && V.sv_ent[veh]) {
-        *V.mode = 1; o(veh32, a, b, c); *V.mode = 4;
-        if (logged++ < 20) logf("guest: vehicle %d use (%lu,%d,%d) handled here", veh, a, b, c);
+    if (*V.mode == 4 && car > 0 && car < 4096 && V.sv_ent[car]) {            /* one of the guest's own cars */
+        *V.mode = 1; o(user32, car32, cmd, flag); *V.mode = 4;
+        g_mycar_used = car;
+        if (logged++ < 20) logf("guest: own vehicle %d use (player %d, cmd %d, flag %d) handled here", car, (short)user32, cmd, flag);
         return;
     }
-    if (*V.mode == 4 && logged++ < 20) logf("guest: vehicle %d use (%lu,%d,%d) sent to host", veh, a, b, c);
-    o(veh32, a, b, c);
+    if (*V.mode == 4 && ncar_on() && is_host_car(car) && (cmd == 2 || cmd == 7)) {   /* 0.16.19: the host's car */
+        static DWORD last; if (GetTickCount() - last > 700) { last = GetTickCount(); ncar_request(car, cmd); }
+        return;
+    }
+    if (*V.mode == 4 && logged++ < 20) logf("guest: vehicle %d use (player %d, cmd %d, flag %d) sent to host", car, (short)user32, cmd, flag);
+    o(user32, car32, cmd, flag);
 }
 
 static void call_create_player(BYTE *g, int pid, float *pos, int flag)
@@ -1671,7 +2044,7 @@ typedef void (__cdecl *fn_ccon)(char *cmd);
 typedef void (__fastcall *fn_relink)(void *self, void *edx);
 static int g_admin_on, g_ms_on, g_rank_on, g_prof_on, g_save_on, g_inited15;
 static BYTE *g_ms_save, *g_ms_load; static fn_v15 g_ms_target;
-static fn_setrank g_setrank; static fn_invitem g_invitem; static fn_invcount g_invcount; static fn_invadd g_invadd;
+static fn_setrank g_setrank; static fn_invitem g_invitem; static fn_invcount g_invcount; static fn_invadd g_invadd, g_invrem;
 typedef int (__cdecl *fn_msgout)(int, int, void *, void *);
 static fn_msgout g_msgout; static float *g_frametime;
 static void install_taxi(BYTE *g);
@@ -1680,9 +2053,16 @@ static BYTE g_msbuf[MS_MAX], g_msrx[MS_MAX], g_msgot[MS_MAX / MS_CHUNK + 1];
 static DWORD g_ms_len, g_ms_ver, g_ms_sendoff, g_ms_rxver, g_ms_rxlen, g_ms_applied;
 static CRITICAL_SECTION g_aq_cs; static char g_aq[32][256]; static volatile LONG g_aq_h, g_aq_t; static HANDLE g_acon_out;
 static void admin_exec(char *line, int depth);
+static void gui_push(const char *fmt, ...); static void gui_drawitem(DRAWITEMSTRUCT *d);
+static void map_open(void); static void map_tp_start(float x, float z);
 static void pinv_request(void); static void give_item(int sid, int cnt); static void find_item(const char *txt);
+static void cars_list(const char *filter); static void car_bring(const char *arg); static int sid_is_car_papers(int sid);
+static void ncar_cmd(const char *what, const char *arg);
+static void newcar_list(const char *filter); static void newcar_cmd(const char *arg);
+static void car_unlock(BYTE *c); static int host_bring_model(DWORD type, const char *model, const float *pos, float yaw);
+static void spawn_list(const char *filter); static void spawn_cmd(const char *arg); static void car_borrow(int pid); static void car_return(void);
 
-static char g_gl[64][1024]; static volatile LONG g_gl_h, g_gl_t; static int g_gui_on;   /* 0.16.12 admin menu output */
+static char g_gl[1024][512]; static volatile LONG g_gl_h, g_gl_t; static int g_gui_on;   /* 0.16.12 admin menu output */
 static void aprint(const char *fmt, ...)
 {
     char b[1024]; va_list ap; DWORD w;
@@ -1690,8 +2070,8 @@ static void aprint(const char *fmt, ...)
     logf("admin: %s", b);
     if (g_gui_on && g_inited15) {
         EnterCriticalSection(&g_aq_cs);
-        if (g_gl_h - g_gl_t >= 64) g_gl_t++;
-        strncpy(g_gl[g_gl_h % 64], b, 1023); g_gl[g_gl_h % 64][1023] = 0; g_gl_h++;
+        if (g_gl_h - g_gl_t >= 1024) g_gl_t++;
+        strncpy(g_gl[g_gl_h % 1024], b, 511); g_gl[g_gl_h % 1024][511] = 0; g_gl_h++;
         LeaveCriticalSection(&g_aq_cs);
     }
     if (g_acon_out) { strcat(b, "\n"); WriteConsoleA(g_acon_out, b, (DWORD)strlen(b), &w, NULL); }
@@ -1699,10 +2079,12 @@ static void aprint(const char *fmt, ...)
 
 static void admin_push(const char *s)
 {
-    if (!g_inited15) return;
+    static int logs; int ok = 0;
+    if (!g_inited15) { logf("admin: '%s' dropped - console not started yet", s); return; }
     EnterCriticalSection(&g_aq_cs);
-    if (g_aq_h - g_aq_t < 32) { strncpy(g_aq[g_aq_h % 32], s, 255); g_aq[g_aq_h % 32][255] = 0; g_aq_h++; }
+    if (g_aq_h - g_aq_t < 32) { strncpy(g_aq[g_aq_h % 32], s, 255); g_aq[g_aq_h % 32][255] = 0; g_aq_h++; ok = 1; }
     LeaveCriticalSection(&g_aq_cs);
+    if (logs++ < 200) logf("admin: queued '%s'%s", s, ok ? "" : " - QUEUE FULL, dropped");
 }
 
 static DWORD WINAPI admin_console_thread(LPVOID u)
@@ -1721,20 +2103,53 @@ static DWORD WINAPI admin_console_thread(LPVOID u)
 }
 
 /* ---- 0.16.12: admin menu window (admin_gui=1). Every button queues an admin command (run on the game
- * thread by admin_tick, like typed ones); what the commands print comes back through aprint's ring. ---- */
+ * thread by admin_tick, like typed ones); what the commands print comes back through aprint's ring.
+ * 0.16.13: dark theme, owner-drawn buttons and lists, header with live status (filled by admin_tick). ---- */
 #pragma comment(lib, "gdi32.lib")
 enum { G_PL = 1000, G_PLREF, G_GOTO, G_BRING, G_BRINGALL, G_X, G_Y, G_Z, G_TP, G_POS, G_MARK, G_BACK, G_UP,
        G_MONEY, G_MONEYB, G_HOURS, G_TIMEB, G_RANKB, G_FIND, G_FINDB, G_HOSTB, G_IT, G_CNT, G_GIVE,
-       G_QUESTS, G_PSAVE, G_PLOAD, G_CMD, G_CMDB, G_OUT, G_SIDE, G_RVAL, G_RSET, G_EXPI, G_EXPV, G_EXPB };
-static HWND g_gw, g_gout;
+       G_QUESTS, G_PSAVE, G_PLOAD, G_CMD, G_CMDB, G_OUT, G_SIDE, G_RVAL, G_RSET, G_EXPI, G_EXPV, G_EXPB, G_TOUGH, G_TOUGHB, G_TOUGHA, G_CARS, G_BRINGCAR, G_SPAWNL, G_SPAWN, G_BORROW, G_RETURN, G_MAP };
+#define C_BG      RGB(24, 25, 31)
+#define C_PANEL   RGB(36, 38, 48)
+#define C_BORDER  RGB(54, 57, 74)
+#define C_EDIT    RGB(46, 48, 60)
+#define C_TEXT    RGB(230, 232, 240)
+#define C_DIM     RGB(150, 155, 172)
+#define C_LOG     RGB(16, 17, 21)
+#define C_LOGTXT  RGB(140, 220, 160)
+#define A_PLAYERS RGB(232, 102, 50)
+#define A_TELE    RGB(63, 167, 214)
+#define A_CHAR    RGB(242, 177, 52)
+#define A_ITEMS   RGB(160, 112, 228)
+#define A_CMD     RGB(92, 191, 122)
+static HWND g_gw, g_gout, g_ghover;
 static int g_gpl_fill, g_git_fill;
-static HWND gui_ctl(HWND p, const char *cls, const char *txt, DWORD st, int x, int y, int w, int h, int id)
+static HFONT g_f_ui, g_f_bold, g_f_title, g_f_big, g_f_mono;
+static HBRUSH g_b_bg, g_b_panel, g_b_edit, g_b_log;
+struct gui_panel { int x, y, w, h; COLORREF a; const char *t; };
+static struct gui_panel g_panels[6]; static int g_npanels;
+static int g_st_pid, g_st_money, g_st_players, g_st_ready; static float g_st_tough;   /* written by admin_tick on the game thread */
+static COLORREF gui_mix(COLORREF c, COLORREF d, int pct)
 {
-    HWND c = CreateWindowExA(!strcmp(cls, "EDIT") || !strcmp(cls, "LISTBOX") ? WS_EX_CLIENTEDGE : 0, cls, txt,
-                             WS_CHILD | WS_VISIBLE | st, x, y, w, h, p, (HMENU)(INT_PTR)id, GetModuleHandleA(NULL), NULL);
-    SendMessageA(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+    return RGB((GetRValue(c) * (100 - pct) + GetRValue(d) * pct) / 100, (GetGValue(c) * (100 - pct) + GetGValue(d) * pct) / 100,
+               (GetBValue(c) * (100 - pct) + GetBValue(d) * pct) / 100);
+}
+static HWND gui_ctl(HWND p, const char *cls, const char *txt, DWORD st, int x, int y, int w, int h, int id, COLORREF accent)
+{
+    HWND c;
+    if (!strcmp(cls, "BUTTON")) st |= BS_OWNERDRAW;
+    if (!strcmp(cls, "EDIT")) st |= WS_BORDER;
+    if (!strcmp(cls, "LISTBOX")) st |= LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | WS_BORDER;
+    c = CreateWindowExA(0, cls, txt, WS_CHILD | WS_VISIBLE | st, x, y, w, h, p, (HMENU)(INT_PTR)id, GetModuleHandleA(NULL), NULL);
+    SendMessageA(c, WM_SETFONT, (WPARAM)(id == G_OUT ? g_f_mono : g_f_ui), TRUE);
+    SetWindowLongPtrA(c, GWLP_USERDATA, (LONG_PTR)accent);
     return c;
 }
+static void gui_panel(int x, int y, int w, int h, COLORREF a, const char *t)
+{
+    if (g_npanels < 6) { struct gui_panel *q = &g_panels[g_npanels++]; q->x = x; q->y = y; q->w = w; q->h = h; q->a = a; q->t = t; }
+}
+static void gui_label(HWND p, const char *t, int x, int y, int w) { HWND c = gui_ctl(p, "STATIC", t, 0, x, y + 4, w, 18, 0, 0); (void)c; }
 static void gui_txt(int id, char *b, int n) { GetDlgItemTextA(g_gw, id, b, n); }
 static int gui_sel_num(int id, const char *key)
 {
@@ -1755,7 +2170,7 @@ static void gui_line(const char *l)
     sprintf(b, "%.1000s\r\n", l);
     SendMessageA(g_gout, EM_SETSEL, n, n); SendMessageA(g_gout, EM_REPLACESEL, 0, (LPARAM)b);
     if (g_gpl_fill && !strncmp(l, "pid ", 4)) SendDlgItemMessageA(g_gw, G_PL, LB_ADDSTRING, 0, (LPARAM)l);
-    if (g_git_fill && !strncmp(l, "  SID ", 6)) SendDlgItemMessageA(g_gw, G_IT, LB_ADDSTRING, 0, (LPARAM)(l + 2));
+    if (g_git_fill && (!strncmp(l, "  SID ", 6) || !strncmp(l, "  CAR ", 6) || !strncmp(l, "  SPAWN ", 8) || !strncmp(l, "  NEWCAR ", 9))) SendDlgItemMessageA(g_gw, G_IT, LB_ADDSTRING, 0, (LPARAM)(l + 2));
     if (!strncmp(l, "me (pid ", 8)) {
         float q[3]; const char *t = strstr(l, " at ");
         if (t && sscanf(t + 4, "%f %f %f", &q[0], &q[1], &q[2]) == 3) {
@@ -1764,26 +2179,115 @@ static void gui_line(const char *l)
         }
     }
 }
+static void gui_rrect(HDC dc, RECT *r, COLORREF fill, COLORREF line, int rad)
+{
+    HBRUSH b = CreateSolidBrush(fill); HPEN p = CreatePen(PS_SOLID, 1, line);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+    RoundRect(dc, r->left, r->top, r->right, r->bottom, rad, rad);
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(b); DeleteObject(p);
+}
+static void gui_paint(HWND w)
+{
+    PAINTSTRUCT ps; HDC dc = BeginPaint(w, &ps); RECT r, cr; int i; char t[160];
+    GetClientRect(w, &cr);
+    FillRect(dc, &cr, g_b_bg);
+    for (i = 0; i < cr.right; i += 4) {                  /* header: hot red -> orange */
+        HBRUSH b = CreateSolidBrush(gui_mix(RGB(120, 22, 26), RGB(232, 110, 40), i * 100 / cr.right));
+        SetRect(&r, i, 0, i + 4, 58); FillRect(dc, &r, b); DeleteObject(b);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SelectObject(dc, g_f_big); SetTextColor(dc, RGB(255, 255, 255));
+    TextOutA(dc, 16, 8, "BOILING POINT  CO-OP", 20);
+    SelectObject(dc, g_f_ui); SetTextColor(dc, RGB(255, 222, 200));
+    TextOutA(dc, 18, 36, "admin menu", 10);
+    SetRect(&r, 100, 35, 160, 53);
+    gui_rrect(dc, &r, *V.mode == 4 ? RGB(40, 120, 190) : RGB(40, 150, 80), RGB(255, 255, 255), 10);
+    SelectObject(dc, g_f_bold); SetTextColor(dc, RGB(255, 255, 255));
+    DrawTextA(dc, *V.mode == 4 ? "GUEST" : "HOST", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (g_st_ready && g_st_tough > 0) sprintf(t, "pid %d    $ %d    %d player%s    enemies x%.1f", g_st_pid, g_st_money, g_st_players, g_st_players == 1 ? "" : "s", g_st_tough);
+    else if (g_st_ready) sprintf(t, "pid %d    $ %d    %d player%s", g_st_pid, g_st_money, g_st_players, g_st_players == 1 ? "" : "s");
+    else strcpy(t, "waiting for the world to load...");
+    SelectObject(dc, g_f_title); SetTextColor(dc, RGB(255, 255, 255));
+    SetRect(&r, 300, 0, cr.right - 16, 58); DrawTextA(dc, t, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    for (i = 0; i < g_npanels; i++) {
+        struct gui_panel *q = &g_panels[i]; RECT a; HBRUSH b;
+        SetRect(&r, q->x, q->y, q->x + q->w, q->y + q->h); gui_rrect(dc, &r, C_PANEL, C_BORDER, 10);
+        SetRect(&a, q->x + 10, q->y + 9, q->x + 14, q->y + 23); b = CreateSolidBrush(q->a); FillRect(dc, &a, b); DeleteObject(b);
+        SelectObject(dc, g_f_title); SetTextColor(dc, q->a);
+        TextOutA(dc, q->x + 20, q->y + 7, q->t, (int)strlen(q->t));
+    }
+    EndPaint(w, &ps);
+}
+static void gui_drawitem(DRAWITEMSTRUCT *d)
+{
+    COLORREF a = (COLORREF)GetWindowLongPtrA(d->hwndItem, GWLP_USERDATA), f; char t[300]; RECT r = d->rcItem;
+    if (d->CtlType == ODT_BUTTON) {
+        int down = (d->itemState & ODS_SELECTED) != 0, hot = d->hwndItem == g_ghover;
+        FillRect(d->hDC, &r, g_b_panel);
+        f = down ? gui_mix(a, RGB(0, 0, 0), 35) : hot ? gui_mix(a, RGB(255, 255, 255), 18) : gui_mix(a, C_PANEL, 18);
+        gui_rrect(d->hDC, &r, f, hot ? RGB(255, 255, 255) : gui_mix(a, RGB(0, 0, 0), 25), 8);
+        GetWindowTextA(d->hwndItem, t, sizeof t);
+        SetBkMode(d->hDC, TRANSPARENT); SetTextColor(d->hDC, (GetRValue(a) * 3 + GetGValue(a) * 6 + GetBValue(a)) / 10 > 150 && !down ? RGB(30, 24, 10) : RGB(255, 255, 255)); SelectObject(d->hDC, g_f_bold);
+        if (down) OffsetRect(&r, 1, 1);
+        DrawTextA(d->hDC, t, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else if (d->CtlType == ODT_LISTBOX) {
+        int sel = (d->itemState & ODS_SELECTED) != 0;
+        HBRUSH b = CreateSolidBrush(sel ? gui_mix(a, C_EDIT, 35) : ((int)d->itemID % 2 ? C_EDIT : gui_mix(C_EDIT, C_PANEL, 50)));
+        FillRect(d->hDC, &r, b); DeleteObject(b);
+        if ((int)d->itemID < 0) return;
+        if (sel) { RECT s = r; s.right = s.left + 3; b = CreateSolidBrush(a); FillRect(d->hDC, &s, b); DeleteObject(b); }
+        SendMessageA(d->hwndItem, LB_GETTEXT, d->itemID, (LPARAM)t);
+        SetBkMode(d->hDC, TRANSPARENT); SelectObject(d->hDC, sel ? g_f_bold : g_f_ui);
+        SetTextColor(d->hDC, strstr(t, "(me)") ? A_CHAR : sel ? RGB(255, 255, 255) : C_TEXT);
+        r.left += 8; DrawTextA(d->hDC, t, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
 static LRESULT CALLBACK gui_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
     char a[200], b[64], c[64]; int id = LOWORD(wp), k;
-    if (m == WM_TIMER) {
+    switch (m) {
+    case WM_TIMER: {
+        static int st_pid = -1, st_money = -1, st_pl = -1, st_ready = -1; POINT pt; HWND h;
         for (;;) {
             char l[1024]; int got = 0;
             EnterCriticalSection(&g_aq_cs);
-            if (g_gl_t != g_gl_h) { strcpy(l, g_gl[g_gl_t % 64]); g_gl_t++; got = 1; }
+            if (g_gl_t != g_gl_h) { strcpy(l, g_gl[g_gl_t % 1024]); g_gl_t++; got = 1; }
             LeaveCriticalSection(&g_aq_cs);
             if (!got) break;
             gui_line(l);
         }
-        return 0;
+        GetCursorPos(&pt); h = WindowFromPoint(pt);
+        if (h && GetParent(h) != w) h = NULL;
+        if (h) { char cls[16]; GetClassNameA(h, cls, sizeof cls); if (_stricmp(cls, "Button")) h = NULL; }
+        if (h != g_ghover) { HWND o = g_ghover; g_ghover = h; if (o) InvalidateRect(o, NULL, FALSE); if (h) InvalidateRect(h, NULL, FALSE); }
+        static float st_t = -1;
+        if (st_pid != g_st_pid || st_money != g_st_money || st_pl != g_st_players || st_ready != g_st_ready || st_t != g_st_tough) {
+            RECT r; st_t = g_st_tough; st_pid = g_st_pid; st_money = g_st_money; st_pl = g_st_players; st_ready = g_st_ready;
+            GetClientRect(w, &r); r.bottom = 58; InvalidateRect(w, &r, FALSE);
+        }
+        return 0; }
+    case WM_PAINT: gui_paint(w); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_DRAWITEM: gui_drawitem((DRAWITEMSTRUCT *)lp); return TRUE;
+    case WM_MEASUREITEM: ((MEASUREITEMSTRUCT *)lp)->itemHeight = 20; return TRUE;
+    case WM_CTLCOLORSTATIC:
+        if ((HWND)lp == g_gout) { SetTextColor((HDC)wp, C_LOGTXT); SetBkColor((HDC)wp, C_LOG); return (LRESULT)g_b_log; }
+        SetTextColor((HDC)wp, C_DIM); SetBkColor((HDC)wp, C_PANEL); return (LRESULT)g_b_panel;
+    case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX:
+        SetTextColor((HDC)wp, C_TEXT); SetBkColor((HDC)wp, C_EDIT); return (LRESULT)g_b_edit;
+    case WM_CLOSE: ShowWindow(w, SW_MINIMIZE); return 0;
+    case WM_COMMAND: break;
+    default: return DefWindowProcA(w, m, wp, lp);
     }
-    if (m == WM_CLOSE) { ShowWindow(w, SW_MINIMIZE); return 0; }
-    if (m != WM_COMMAND || HIWORD(wp) != BN_CLICKED) {
-        if (m == WM_COMMAND && id == G_PL && HIWORD(wp) == LBN_DBLCLK) { k = gui_sel_num(G_PL, "pid "); if (k) gui_push("goto %d", k); }
-        if (m == WM_COMMAND && id == G_IT && HIWORD(wp) == LBN_DBLCLK) { k = gui_sel_num(G_IT, "SID "); gui_txt(G_CNT, b, 16); if (k) gui_push("give %d %d", k, atoi(b) > 0 ? atoi(b) : 1); }
-        return DefWindowProcA(w, m, wp, lp);
-    }
+    if (HIWORD(wp) == LBN_DBLCLK && id == G_PL) { k = gui_sel_num(G_PL, "pid "); if (k) gui_push("goto %d", k); return 0; }
+    if (HIWORD(wp) == LBN_DBLCLK && id == G_IT) {
+        { char t2[300]; int i2 = (int)SendDlgItemMessageA(w, G_IT, LB_GETCURSEL, 0, 0); t2[0] = 0;
+          if (i2 >= 0) SendDlgItemMessageA(w, G_IT, LB_GETTEXT, i2, (LPARAM)t2);
+          if (!strncmp(t2, "SPAWN ", 6)) { gui_push("spawn %d", atoi(t2 + 6)); return 0; } }
+        k = gui_sel_num(G_IT, "NEWCAR "); if (k) { gui_push("newcar %d", k); return 0; }
+        k = gui_sel_num(G_IT, "CAR "); if (k) { gui_push("bringcar %d", k); return 0; }
+        k = gui_sel_num(G_IT, "SID "); gui_txt(G_CNT, b, 16); if (k) gui_push("give %d %d", k, atoi(b) > 0 ? atoi(b) : 1); return 0; }
+    if (HIWORD(wp) != BN_CLICKED) return DefWindowProcA(w, m, wp, lp);
     switch (id) {
     case G_PLREF: SendDlgItemMessageA(w, G_PL, LB_RESETCONTENT, 0, 0); g_gpl_fill = 1; admin_push("players"); break;
     case G_GOTO: k = gui_sel_num(G_PL, "pid "); if (k) gui_push("goto %d", k); else admin_push("goto"); break;
@@ -1801,79 +2305,349 @@ static LRESULT CALLBACK gui_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     case G_EXPB: gui_txt(G_EXPI, a, 16); gui_txt(G_EXPV, b, 32); if (a[0] && b[0]) gui_push("exp %d %s", atoi(a), b); break;
     case G_FINDB: SendDlgItemMessageA(w, G_IT, LB_RESETCONTENT, 0, 0); g_git_fill = 1; gui_txt(G_FIND, a, 120); gui_push("finditem %s", a); break;
     case G_HOSTB: SendDlgItemMessageA(w, G_IT, LB_RESETCONTENT, 0, 0); g_git_fill = 1; admin_push("hostitems"); break;
+    case G_SPAWNL: SendDlgItemMessageA(w, G_IT, LB_RESETCONTENT, 0, 0); g_git_fill = 1; gui_txt(G_FIND, a, 120); gui_push("spawnlist %s", a); break;
+    case G_SPAWN: { char t2[300]; int i2 = (int)SendDlgItemMessageA(w, G_IT, LB_GETCURSEL, 0, 0);
+            t2[0] = 0; if (i2 >= 0) SendDlgItemMessageA(w, G_IT, LB_GETTEXT, i2, (LPARAM)t2);
+            if (!strncmp(t2, "SPAWN ", 6)) gui_push("spawn %d", atoi(t2 + 6)); else aprint("press 'Spawn list' and pick something first"); } break;
+    case G_BORROW: admin_push("borrow"); break;
+    case G_RETURN: admin_push("returncar"); break;
+    case G_CARS: SendDlgItemMessageA(w, G_IT, LB_RESETCONTENT, 0, 0); g_git_fill = 1; gui_txt(G_FIND, a, 120); gui_push("newcars %s", a); break;
+    case G_BRINGCAR: k = gui_sel_num(G_IT, "NEWCAR "); if (k) gui_push("newcar %d", k);
+        else { k = gui_sel_num(G_IT, "CAR "); if (k) gui_push("bringcar %d", k); else aprint("press 'All vehicles' and pick one first"); } break;
     case G_GIVE: k = gui_sel_num(G_IT, "SID "); gui_txt(G_CNT, b, 16);
         if (k) gui_push("give %d %d", k, atoi(b) > 0 ? atoi(b) : 1); else aprint("pick an item in the list first (Find or Host has)"); break;
+    case G_TOUGHB: gui_txt(G_TOUGH, a, 32); if (a[0]) gui_push("toughness %s", a); break;
+    case G_TOUGHA: admin_push("toughness auto"); break;
     case G_QUESTS: admin_push("quests"); break;
     case G_PSAVE: admin_push("profile save"); break;
     case G_PLOAD: admin_push("profile load"); break;
     case G_CMDB: gui_txt(G_CMD, a, 190); if (a[0]) { admin_push(a); SetDlgItemTextA(w, G_CMD, ""); } break;
+    case G_MAP: map_open(); break;
     }
     return 0;
 }
+/* ---- 0.16.22: world map window (admin menu "World map"). The world is a 64 x 56 grid of 200 m cells
+ * (vital: smid = row*128 + col + 1, wldGetSmOrigin(smid) = cell centre). map\WORLD.MAP lists every cell's
+ * tile type (mapdata\list.ini -> mapdata\<tile>.bmp, the level editor's tile pictures) and rotation, then the
+ * named places. The picture is put together once from those tiles; players are drawn on it live.
+ * Double-click = teleport there (safe landing: held in the air until that map part is loaded, then put on the
+ * ground found by wldTraceSegment). Right-drag = move, wheel = zoom. ---- */
+#define MAP_COLS 64
+#define MAP_ROWS 56
+#define MAP_TS 32
+static HDC g_map_dc; static HBITMAP g_map_bm; static int g_map_ok; static HWND g_mapw, g_map_list;
+struct map_loc { int cell; char name[64]; };
+static struct map_loc g_mloc[160]; static int g_nmloc;
+static short g_mtype[MAP_COLS * MAP_ROWS];
+static volatile float g_map_S, g_map_offx, g_map_offz; static volatile int g_map_cal;   /* set on the game thread */
+struct map_dot { float x, z; int pid, kind; };                  /* kind 0 me, 1 other player, 2 car */
+static struct map_dot g_mdot[96]; static volatile int g_nmdot;
+static float g_mzoom = 0.0f, g_mpx, g_mpy; static int g_mdrag, g_mdx, g_mdy, g_mhavepick; static float g_mpick[2];
+static char g_mstatus[200];
+enum { M_LIST = 3000, M_GO, M_ME, M_FIT };
+static void map_build(void)
+{
+    char dir[MAX_PATH], path[MAX_PATH], key[32], bmp[64], *s; BYTE *d = NULL; DWORD n = 0, i, cnt, st; HANDLE f; HDC sdc;
+    static char tname_[200][40]; static HBITMAP tb[200]; static int tried[200];
+    BITMAPINFO bi; void *bits; HBRUSH empty, filler;
+    strcpy(dir, g_ini); s = strrchr(dir, '\\'); if (s) s[1] = 0; else dir[0] = 0;
+    sprintf(path, "%smap\\WORLD.MAP", dir);
+    f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) { strcpy(g_mstatus, "map\\WORLD.MAP not found"); return; }
+    n = GetFileSize(f, NULL); d = (BYTE *)malloc(n + 1);
+    if (!d || !ReadFile(f, d, n, &i, NULL) || i != n) { CloseHandle(f); free(d); return; }
+    CloseHandle(f);
+    memset(&bi, 0, sizeof bi); bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = MAP_COLS * MAP_TS; bi.bmiHeader.biHeight = -MAP_ROWS * MAP_TS;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 24;
+    sdc = GetDC(NULL); g_map_dc = CreateCompatibleDC(sdc);
+    g_map_bm = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0); ReleaseDC(NULL, sdc);
+    if (!g_map_bm) { free(d); return; }
+    SelectObject(g_map_dc, g_map_bm);
+    { RECT r; SetRect(&r, 0, 0, MAP_COLS * MAP_TS, MAP_ROWS * MAP_TS); empty = CreateSolidBrush(RGB(14, 16, 20)); FillRect(g_map_dc, &r, empty); }
+    filler = CreateSolidBrush(RGB(46, 66, 38));
+    SetStretchBltMode(g_map_dc, HALFTONE);
+    cnt = n >= 4 ? *(DWORD *)d : 0; if (4 + cnt * 6 > n) cnt = 0;
+    sprintf(path, "%smapdata\\list.ini", dir);
+    for (i = 0; i < cnt; i++) {
+        WORD cell = *(WORD *)(d + 4 + i * 6), type = *(WORD *)(d + 6 + i * 6), rot = *(WORD *)(d + 8 + i * 6);
+        int col = (cell - 1) & 127, row = (cell - 1) >> 7, x = col * MAP_TS, y = row * MAP_TS, k = rot & 3; POINT pt[3]; HDC tdc; BITMAP bm;
+        if (cell < 1 || col >= MAP_COLS || row >= MAP_ROWS) continue;
+        g_mtype[row * MAP_COLS + col] = (short)type;
+        if (type >= 200) continue;
+        if (!tried[type]) {
+            tried[type] = 1;
+            sprintf(key, "bmpname%d", type); GetPrivateProfileStringA("common", key, "", bmp, sizeof bmp, path);
+            sprintf(key, "name%d", type); GetPrivateProfileStringA("common", key, "", tname_[type], sizeof tname_[type], path);
+            if (!_stricmp(bmp, "test.bmp")) strcpy(bmp, "forest.bmp");        /* placeholder picture in the editor's list */
+            if (bmp[0]) { char p2[MAX_PATH]; sprintf(p2, "%smapdata\\%s", dir, bmp); tb[type] = (HBITMAP)LoadImageA(NULL, p2, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE); }
+        }
+        if (!tb[type]) { RECT r; SetRect(&r, x, y, x + MAP_TS, y + MAP_TS); FillRect(g_map_dc, &r, filler); continue; }
+        tdc = CreateCompatibleDC(g_map_dc); SelectObject(tdc, tb[type]); GetObject(tb[type], sizeof bm, &bm);
+        /* rotation k * 90 degrees clockwise: where the picture's top-left, top-right and bottom-left corners go */
+        if (k == 0) { pt[0].x = x; pt[0].y = y; pt[1].x = x + MAP_TS; pt[1].y = y; pt[2].x = x; pt[2].y = y + MAP_TS; }
+        else if (k == 1) { pt[0].x = x + MAP_TS; pt[0].y = y; pt[1].x = x + MAP_TS; pt[1].y = y + MAP_TS; pt[2].x = x; pt[2].y = y; }
+        else if (k == 2) { pt[0].x = x + MAP_TS; pt[0].y = y + MAP_TS; pt[1].x = x; pt[1].y = y + MAP_TS; pt[2].x = x + MAP_TS; pt[2].y = y; }
+        else { pt[0].x = x; pt[0].y = y + MAP_TS; pt[1].x = x; pt[1].y = y; pt[2].x = x + MAP_TS; pt[2].y = y + MAP_TS; }
+        if (bm.bmWidth == MAP_TS && k == 0) BitBlt(g_map_dc, x, y, MAP_TS, MAP_TS, tdc, 0, 0, SRCCOPY);
+        else {
+            HDC sc = CreateCompatibleDC(g_map_dc); HBITMAP sb = CreateCompatibleBitmap(g_map_dc, MAP_TS, MAP_TS);
+            SelectObject(sc, sb); SetStretchBltMode(sc, HALFTONE);
+            StretchBlt(sc, 0, 0, MAP_TS, MAP_TS, tdc, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+            PlgBlt(g_map_dc, pt, sc, 0, 0, MAP_TS, MAP_TS, NULL, 0, 0);
+            DeleteDC(sc); DeleteObject(sb);
+        }
+        DeleteDC(tdc);
+    }
+    /* named places: [dword 1][dword cell][byte len][name] after the cell list */
+    st = 4 + cnt * 6; g_nmloc = 0;
+    for (i = st + 8; i + 1 < n && g_nmloc < 160; ) {
+        DWORD L = d[i], cell, k2, ok = 1;
+        if (L >= 3 && L <= 63 && i + 1 + L <= n && *(DWORD *)(d + i - 8) == 1) {
+            cell = *(DWORD *)(d + i - 4);
+            for (k2 = 0; k2 < L; k2++) if (d[i + 1 + k2] < 32 || d[i + 1 + k2] > 126) { ok = 0; break; }
+            if (ok && cell >= 1 && cell <= 7168) {
+                char nm[64]; memcpy(nm, d + i + 1, L); nm[L] = 0;
+                if (nm[0] >= 'A' && nm[0] <= 'Z' && !strstr(nm, " for ") && !strchr(nm, '_')) { g_mloc[g_nmloc].cell = (int)cell; strcpy(g_mloc[g_nmloc].name, nm); g_nmloc++; }
+                i += 1 + L; continue;
+            }
+        }
+        i++;
+    }
+    DeleteObject(empty); DeleteObject(filler); free(d);
+    g_map_ok = 1;
+}
+/* composite picture pixel <-> absolute world position (needs the game-thread calibration) */
+static int map_px_to_world(float px, float py, float *x, float *z)
+{
+    if (!g_map_cal) return 0;
+    *x = g_map_offx + (px / MAP_TS - 0.5f) * g_map_S; *z = g_map_offz + (py / MAP_TS - 0.5f) * g_map_S; return 1;
+}
+static int map_world_to_px(float x, float z, float *px, float *py)
+{
+    if (!g_map_cal || g_map_S <= 0) return 0;
+    *px = ((x - g_map_offx) / g_map_S + 0.5f) * MAP_TS; *py = ((z - g_map_offz) / g_map_S + 0.5f) * MAP_TS; return 1;
+}
+static void map_view_rect(HWND w, RECT *v) { GetClientRect(w, v); v->right -= 230; v->bottom -= 26; }
+static void map_fit(HWND w)
+{
+    RECT v; map_view_rect(w, &v);
+    g_mzoom = (float)(v.right) / (MAP_COLS * MAP_TS); if ((float)v.bottom / (MAP_ROWS * MAP_TS) < g_mzoom) g_mzoom = (float)v.bottom / (MAP_ROWS * MAP_TS);
+    g_mpx = 0; g_mpy = 0;
+}
+static void map_center(HWND w, float px, float py)
+{
+    RECT v; map_view_rect(w, &v);
+    g_mpx = px - v.right / 2.0f / g_mzoom; g_mpy = py - v.bottom / 2.0f / g_mzoom;
+}
+static void map_paint(HWND w)
+{
+    PAINTSTRUCT ps; HDC dc = BeginPaint(w, &ps), mdc; HBITMAP mb; RECT v, cr, used[160]; int i, nused = 0; HBRUSH bg;
+    GetClientRect(w, &cr); map_view_rect(w, &v);
+    mdc = CreateCompatibleDC(dc); mb = CreateCompatibleBitmap(dc, cr.right, cr.bottom); SelectObject(mdc, mb);
+    bg = CreateSolidBrush(C_BG); FillRect(mdc, &cr, bg); DeleteObject(bg);
+    if (g_map_ok) {
+        SetStretchBltMode(mdc, g_mzoom < 1.0f ? HALFTONE : COLORONCOLOR); SetBrushOrgEx(mdc, 0, 0, NULL);
+        StretchBlt(mdc, (int)(-g_mpx * g_mzoom), (int)(-g_mpy * g_mzoom), (int)(MAP_COLS * MAP_TS * g_mzoom), (int)(MAP_ROWS * MAP_TS * g_mzoom),
+                   g_map_dc, 0, 0, MAP_COLS * MAP_TS, MAP_ROWS * MAP_TS, SRCCOPY);
+        SetBkMode(mdc, TRANSPARENT); SelectObject(mdc, g_f_bold);
+        for (i = 0; i < g_nmloc; i++) {               /* place names, skipping ones that would overlap */
+            int col = (g_mloc[i].cell - 1) & 127, row = (g_mloc[i].cell - 1) >> 7, k, hit = 0; SIZE sz; RECT r;
+            int x = (int)(((col + 0.5f) * MAP_TS - g_mpx) * g_mzoom), y = (int)(((row + 0.5f) * MAP_TS - g_mpy) * g_mzoom);
+            if (x < 0 || y < 0 || x > v.right || y > v.bottom) continue;
+            GetTextExtentPoint32A(mdc, g_mloc[i].name, (int)strlen(g_mloc[i].name), &sz);
+            SetRect(&r, x - sz.cx / 2 - 2, y - sz.cy / 2, x + sz.cx / 2 + 2, y + sz.cy / 2);
+            for (k = 0; k < nused; k++) { RECT t; if (IntersectRect(&t, &r, &used[k])) { hit = 1; break; } }
+            if (hit) continue;
+            used[nused++] = r;
+            SetTextColor(mdc, RGB(0, 0, 0)); TextOutA(mdc, r.left + 3, r.top + 1, g_mloc[i].name, (int)strlen(g_mloc[i].name));
+            SetTextColor(mdc, RGB(255, 236, 140)); TextOutA(mdc, r.left + 2, r.top, g_mloc[i].name, (int)strlen(g_mloc[i].name));
+        }
+        for (i = 0; i < g_nmdot; i++) {               /* cars, then players on top */
+            float px, py; int x, y, rad; HBRUSH b; HPEN p; HGDIOBJ ob, op; struct map_dot q = g_mdot[i];
+            if (!map_world_to_px(q.x, q.z, &px, &py)) break;
+            x = (int)((px - g_mpx) * g_mzoom); y = (int)((py - g_mpy) * g_mzoom);
+            if (x < -10 || y < -10 || x > v.right + 10 || y > v.bottom + 10) continue;
+            rad = q.kind == 2 ? 3 : 6;
+            b = CreateSolidBrush(q.kind == 0 ? RGB(255, 60, 60) : q.kind == 1 ? RGB(70, 170, 255) : RGB(220, 220, 220));
+            p = CreatePen(PS_SOLID, 2, RGB(0, 0, 0)); ob = SelectObject(mdc, b); op = SelectObject(mdc, p);
+            Ellipse(mdc, x - rad, y - rad, x + rad, y + rad);
+            SelectObject(mdc, ob); SelectObject(mdc, op); DeleteObject(b); DeleteObject(p);
+            if (q.kind < 2) { char t[24]; sprintf(t, q.kind == 0 ? "me" : "pid %d", q.pid); SetTextColor(mdc, RGB(255, 255, 255)); TextOutA(mdc, x + 8, y - 8, t, (int)strlen(t)); }
+        }
+        if (g_mhavepick) {
+            float px, py; if (map_world_to_px(g_mpick[0], g_mpick[1], &px, &py)) {
+                int x = (int)((px - g_mpx) * g_mzoom), y = (int)((py - g_mpy) * g_mzoom); HPEN p = CreatePen(PS_SOLID, 2, RGB(255, 255, 0)); HGDIOBJ op = SelectObject(mdc, p);
+                MoveToEx(mdc, x - 9, y, NULL); LineTo(mdc, x + 10, y); MoveToEx(mdc, x, y - 9, NULL); LineTo(mdc, x, y + 10);
+                SelectObject(mdc, op); DeleteObject(p); }
+        }
+    } else { SetTextColor(mdc, C_TEXT); SetBkMode(mdc, TRANSPARENT); TextOutA(mdc, 20, 20, g_mstatus[0] ? g_mstatus : "map not loaded", (int)strlen(g_mstatus[0] ? g_mstatus : "map not loaded")); }
+    {   RECT s; SetRect(&s, 0, cr.bottom - 26, cr.right - 230, cr.bottom); bg = CreateSolidBrush(C_PANEL); FillRect(mdc, &s, bg); DeleteObject(bg);
+        SelectObject(mdc, g_f_ui); SetTextColor(mdc, C_TEXT); SetBkMode(mdc, TRANSPARENT); s.left += 8;
+        DrawTextA(mdc, g_mstatus, -1, &s, DT_LEFT | DT_VCENTER | DT_SINGLELINE); }
+    BitBlt(dc, 0, 0, cr.right, cr.bottom, mdc, 0, 0, SRCCOPY);
+    DeleteDC(mdc); DeleteObject(mb);
+    EndPaint(w, &ps);
+}
+static void map_status_at(HWND w, int mx, int my)
+{
+    float px = mx / g_mzoom + g_mpx, py = my / g_mzoom + g_mpy, x, z; int col = (int)(px / MAP_TS), row = (int)(py / MAP_TS), i, best = -1; float bd = 1e30f;
+    if (col < 0 || row < 0 || col >= MAP_COLS || row >= MAP_ROWS) { g_mstatus[0] = 0; return; }
+    for (i = 0; i < g_nmloc; i++) { float dc = (float)(((g_mloc[i].cell - 1) & 127) - col), dr = (float)(((g_mloc[i].cell - 1) >> 7) - row), dd = dc * dc + dr * dr; if (dd < bd) { bd = dd; best = i; } }
+    if (map_px_to_world(px, py, &x, &z)) sprintf(g_mstatus, "X %.0f  Z %.0f   cell %d,%d%s%s   (double-click = teleport, right-drag = move, wheel = zoom)", x, z, col, row, best >= 0 && bd < 9 ? "  near " : "", best >= 0 && bd < 9 ? g_mloc[best].name : "");
+    else sprintf(g_mstatus, "cell %d,%d - waiting for the game world to load (no coordinates yet)", col, row);
+}
+static LRESULT CALLBACK map_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
+{
+    RECT v; int mx = (short)LOWORD(lp), my = (short)HIWORD(lp);
+    switch (m) {
+    case WM_PAINT: map_paint(w); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_TIMER: { RECT r; map_view_rect(w, &r); InvalidateRect(w, &r, FALSE); return 0; }
+    case WM_SIZE: { RECT c; GetClientRect(w, &c); if (g_map_list) MoveWindow(g_map_list, c.right - 222, 8, 214, c.bottom - 120, TRUE);
+        if (GetDlgItem(w, M_GO)) { MoveWindow(GetDlgItem(w, M_GO), c.right - 222, c.bottom - 104, 214, 28, TRUE); MoveWindow(GetDlgItem(w, M_ME), c.right - 222, c.bottom - 70, 104, 28, TRUE); MoveWindow(GetDlgItem(w, M_FIT), c.right - 112, c.bottom - 70, 104, 28, TRUE); }
+        InvalidateRect(w, NULL, FALSE); return 0; }
+    case WM_MOUSEWHEEL: {
+        POINT pt; float px, py, z0 = g_mzoom; pt.x = mx; pt.y = my; ScreenToClient(w, &pt);
+        px = pt.x / g_mzoom + g_mpx; py = pt.y / g_mzoom + g_mpy;
+        g_mzoom *= (short)HIWORD(wp) > 0 ? 1.25f : 0.8f; if (g_mzoom < 0.1f) g_mzoom = 0.1f; if (g_mzoom > 6.0f) g_mzoom = 6.0f;
+        if (g_mzoom != z0) { g_mpx = px - pt.x / g_mzoom; g_mpy = py - pt.y / g_mzoom; }
+        map_view_rect(w, &v); InvalidateRect(w, &v, FALSE); return 0; }
+    case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: g_mdrag = 1; g_mdx = mx; g_mdy = my; SetCapture(w); return 0;
+    case WM_RBUTTONUP: case WM_MBUTTONUP: g_mdrag = 0; ReleaseCapture(); return 0;
+    case WM_MOUSEMOVE:
+        if (g_mdrag) { g_mpx -= (mx - g_mdx) / g_mzoom; g_mpy -= (my - g_mdy) / g_mzoom; g_mdx = mx; g_mdy = my; }
+        map_status_at(w, mx, my); map_view_rect(w, &v); InvalidateRect(w, NULL, FALSE); return 0;
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
+        float x, z; map_view_rect(w, &v); if (mx > v.right || my > v.bottom) return 0;
+        if (map_px_to_world(mx / g_mzoom + g_mpx, my / g_mzoom + g_mpy, &x, &z)) {
+            g_mpick[0] = x; g_mpick[1] = z; g_mhavepick = 1;
+            if (m == WM_LBUTTONDBLCLK) gui_push("maptp %.0f %.0f", x, z);
+        }
+        InvalidateRect(w, &v, FALSE); return 0; }
+    case WM_COMMAND:
+        if (LOWORD(wp) == M_FIT) { map_fit(w); InvalidateRect(w, NULL, FALSE); }
+        else if (LOWORD(wp) == M_ME) { int i; for (i = 0; i < g_nmdot; i++) if (g_mdot[i].kind == 0) { float px, py; if (map_world_to_px(g_mdot[i].x, g_mdot[i].z, &px, &py)) { if (g_mzoom < 1.0f) g_mzoom = 1.0f; map_center(w, px, py); } } InvalidateRect(w, NULL, FALSE); }
+        else if ((LOWORD(wp) == M_GO && HIWORD(wp) == BN_CLICKED) || (LOWORD(wp) == M_LIST && HIWORD(wp) == LBN_DBLCLK) || (LOWORD(wp) == M_LIST && HIWORD(wp) == LBN_SELCHANGE)) {
+            int s = (int)SendMessageA(g_map_list, LB_GETCURSEL, 0, 0), k; float x, z;
+            if (s < 0) return 0;
+            k = (int)SendMessageA(g_map_list, LB_GETITEMDATA, s, 0);
+            if (k < 0 || k >= g_nmloc) return 0;
+            {   int col = (g_mloc[k].cell - 1) & 127, row = (g_mloc[k].cell - 1) >> 7; float px = (col + 0.5f) * MAP_TS, py = (row + 0.5f) * MAP_TS;
+                if (g_mzoom < 1.0f) g_mzoom = 1.0f; map_center(w, px, py);
+                if (HIWORD(wp) != LBN_SELCHANGE && map_px_to_world(px, py, &x, &z)) gui_push("maptp %.0f %.0f", x, z); }
+            InvalidateRect(w, NULL, FALSE);
+        }
+        return 0;
+    case WM_DRAWITEM: gui_drawitem((DRAWITEMSTRUCT *)lp); return TRUE;
+    case WM_MEASUREITEM: ((MEASUREITEMSTRUCT *)lp)->itemHeight = 20; return TRUE;
+    case WM_CTLCOLORLISTBOX: SetTextColor((HDC)wp, C_TEXT); SetBkColor((HDC)wp, C_EDIT); return (LRESULT)g_b_edit;
+    case WM_CLOSE: ShowWindow(w, SW_HIDE); return 0;
+    }
+    return DefWindowProcA(w, m, wp, lp);
+}
+static int map_loc_cmp(const void *a, const void *b) { return _stricmp(((const struct map_loc *)a)->name, ((const struct map_loc *)b)->name); }
+static void map_open(void)
+{
+    WNDCLASSA wc; int i; HWND b;
+    if (g_mapw) { ShowWindow(g_mapw, SW_SHOW); SetForegroundWindow(g_mapw); return; }
+    if (!g_map_ok) map_build();
+    if (g_nmloc > 1) qsort(g_mloc, g_nmloc, sizeof g_mloc[0], map_loc_cmp);
+    memset(&wc, 0, sizeof wc); wc.lpfnWndProc = map_proc; wc.hInstance = GetModuleHandleA(NULL); wc.style = CS_DBLCLKS;
+    wc.hbrBackground = g_b_bg; wc.lpszClassName = "bpcoop_map"; wc.hCursor = LoadCursor(NULL, IDC_CROSS);
+    RegisterClassA(&wc);
+    g_mapw = CreateWindowExA(0, "bpcoop_map", "Boiling Point co-op - world map", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                             80, 60, 1180, 860, NULL, NULL, wc.hInstance, NULL);
+    g_map_list = gui_ctl(g_mapw, "LISTBOX", "", WS_VSCROLL | LBS_NOTIFY, 950, 8, 214, 700, M_LIST, A_TELE);
+    for (i = 0; i < g_nmloc; i++) { int ix = (int)SendMessageA(g_map_list, LB_ADDSTRING, 0, (LPARAM)g_mloc[i].name); SendMessageA(g_map_list, LB_SETITEMDATA, ix, i); }
+    b = gui_ctl(g_mapw, "BUTTON", "Teleport to selected place", 0, 950, 720, 214, 28, M_GO, A_TELE); (void)b;
+    gui_ctl(g_mapw, "BUTTON", "Find me", 0, 950, 754, 104, 28, M_ME, A_PLAYERS);
+    gui_ctl(g_mapw, "BUTTON", "Whole map", 0, 1060, 754, 104, 28, M_FIT, A_CMD);
+    map_fit(g_mapw);
+    strcpy(g_mstatus, g_map_ok ? "Double-click the map to teleport there. Right-drag to move, mouse wheel to zoom." : g_mstatus);
+    ShowWindow(g_mapw, SW_SHOW); SetTimer(g_mapw, 1, 500, NULL);
+    { RECT c; GetClientRect(g_mapw, &c); SendMessageA(g_mapw, WM_SIZE, 0, MAKELPARAM(c.right, c.bottom)); }
+}
+static HFONT gui_font(int h, int weight, const char *face)
+{
+    return CreateFontA(-h, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
+}
 static DWORD WINAPI admin_gui_thread(LPVOID u)
 {
-    WNDCLASSA wc; MSG msg; HWND w; int y; char t[80];
+    WNDCLASSA wc; MSG msg; HWND w; char t[80]; RECT wr; int X = 12, R = 364, W = 336, RW = 334, y0 = 70, y1, y2, y3;
+    g_f_ui = gui_font(13, FW_NORMAL, "Segoe UI"); g_f_bold = gui_font(13, FW_SEMIBOLD, "Segoe UI");
+    g_f_title = gui_font(15, FW_BOLD, "Segoe UI"); g_f_big = gui_font(24, FW_HEAVY, "Segoe UI"); g_f_mono = gui_font(13, FW_NORMAL, "Consolas");
+    g_b_bg = CreateSolidBrush(C_BG); g_b_panel = CreateSolidBrush(C_PANEL); g_b_edit = CreateSolidBrush(C_EDIT); g_b_log = CreateSolidBrush(C_LOG);
     memset(&wc, 0, sizeof wc); wc.lpfnWndProc = gui_proc; wc.hInstance = GetModuleHandleA(NULL);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); wc.lpszClassName = "bpcoop_admin"; wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = g_b_bg; wc.lpszClassName = "bpcoop_admin"; wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassA(&wc);
     sprintf(t, "Boiling Point co-op admin (%s)", *V.mode == 4 ? "guest" : "host");
-    g_gw = w = CreateWindowExA(0, "bpcoop_admin", t, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                               40, 40, 700, 640, NULL, NULL, wc.hInstance, NULL);
+    SetRect(&wr, 0, 0, 710, 712); AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
+    g_gw = w = CreateWindowExA(0, "bpcoop_admin", t, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+                               40, 40, wr.right - wr.left, wr.bottom - wr.top, NULL, NULL, wc.hInstance, NULL);
     /* players */
-    gui_ctl(w, "BUTTON", "Players", BS_GROUPBOX, 8, 4, 340, 170, 0);
-    gui_ctl(w, "LISTBOX", "", WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY | WS_TABSTOP, 16, 22, 324, 110, G_PL);
-    SendDlgItemMessageA(w, G_PL, LB_SETHORIZONTALEXTENT, 900, 0);
-    gui_ctl(w, "BUTTON", "Refresh", WS_TABSTOP, 16, 138, 70, 26, G_PLREF);
-    gui_ctl(w, "BUTTON", "Go to", WS_TABSTOP, 92, 138, 70, 26, G_GOTO);
-    gui_ctl(w, "BUTTON", "Bring here", WS_TABSTOP, 168, 138, 80, 26, G_BRING);
-    gui_ctl(w, "BUTTON", "Bring all", WS_TABSTOP, 254, 138, 80, 26, G_BRINGALL);
+    gui_panel(X - 4, y0, W + 8, 178, A_PLAYERS, "PLAYERS");
+    gui_ctl(w, "LISTBOX", "", WS_VSCROLL | LBS_NOTIFY | WS_TABSTOP, X + 6, y0 + 32, W - 12, 72, G_PL, A_PLAYERS);
+    gui_label(w, "enemy toughness x", X + 6, y0 + 110, 104);
+    gui_ctl(w, "EDIT", "1.5", ES_AUTOHSCROLL | WS_TABSTOP, X + 112, y0 + 111, 40, 22, G_TOUGH, A_PLAYERS);
+    gui_ctl(w, "BUTTON", "Set", WS_TABSTOP, X + 158, y0 + 108, 60, 28, G_TOUGHB, A_PLAYERS);
+    gui_ctl(w, "BUTTON", "Auto", WS_TABSTOP, X + 224, y0 + 108, 60, 28, G_TOUGHA, A_PLAYERS);
+    gui_ctl(w, "BUTTON", "Refresh", WS_TABSTOP, X + 6, y0 + 142, 74, 28, G_PLREF, A_PLAYERS);
+    gui_ctl(w, "BUTTON", "Go to", WS_TABSTOP, X + 86, y0 + 142, 74, 28, G_GOTO, A_PLAYERS);
+    gui_ctl(w, "BUTTON", "Bring here", WS_TABSTOP, X + 166, y0 + 142, 80, 28, G_BRING, A_PLAYERS);
+    gui_ctl(w, "BUTTON", "Bring all", WS_TABSTOP, X + 252, y0 + 142, 78, 28, G_BRINGALL, A_PLAYERS);
     /* teleport */
-    gui_ctl(w, "BUTTON", "Position / teleport", BS_GROUPBOX, 8, 178, 340, 86, 0);
-    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 16, 198, 70, 22, G_X);
-    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 92, 198, 70, 22, G_Y);
-    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 168, 198, 70, 22, G_Z);
-    gui_ctl(w, "BUTTON", "Teleport", WS_TABSTOP, 246, 196, 88, 26, G_TP);
-    gui_ctl(w, "BUTTON", "My position", WS_TABSTOP, 16, 228, 78, 26, G_POS);
-    gui_ctl(w, "BUTTON", "Mark", WS_TABSTOP, 100, 228, 54, 26, G_MARK);
-    gui_ctl(w, "BUTTON", "Back to mark", WS_TABSTOP, 160, 228, 84, 26, G_BACK);
-    gui_ctl(w, "BUTTON", "Unstuck (up)", WS_TABSTOP, 250, 228, 84, 26, G_UP);
+    y1 = y0 + 186;
+    gui_panel(X - 4, y1, W + 8, 102, A_TELE, "POSITION / TELEPORT");
+    gui_label(w, "X", X + 6, y1 + 32, 10); gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, X + 18, y1 + 33, 62, 22, G_X, A_TELE);
+    gui_label(w, "Y", X + 86, y1 + 32, 10); gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, X + 98, y1 + 33, 62, 22, G_Y, A_TELE);
+    gui_label(w, "Z", X + 166, y1 + 32, 10); gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, X + 178, y1 + 33, 62, 22, G_Z, A_TELE);
+    gui_ctl(w, "BUTTON", "Teleport", WS_TABSTOP, X + 248, y1 + 30, 82, 28, G_TP, A_TELE);
+    gui_ctl(w, "BUTTON", "Where am I", WS_TABSTOP, X + 6, y1 + 66, 82, 28, G_POS, A_TELE);
+    gui_ctl(w, "BUTTON", "Mark", WS_TABSTOP, X + 94, y1 + 66, 58, 28, G_MARK, A_TELE);
+    gui_ctl(w, "BUTTON", "Go to mark", WS_TABSTOP, X + 158, y1 + 66, 86, 28, G_BACK, A_TELE);
+    gui_ctl(w, "BUTTON", "Unstuck", WS_TABSTOP, X + 250, y1 + 66, 80, 28, G_UP, A_TELE);
+    gui_ctl(w, "BUTTON", "WORLD MAP", WS_TABSTOP, X + 168, y1 + 4, 162, 24, G_MAP, A_CHAR);
     /* character / world */
-    gui_ctl(w, "BUTTON", "Character / world", BS_GROUPBOX, 8, 268, 340, 150, 0);
-    gui_ctl(w, "EDIT", "1000", ES_AUTOHSCROLL | WS_TABSTOP, 16, 288, 90, 22, G_MONEY);
-    gui_ctl(w, "BUTTON", "Add money", WS_TABSTOP, 112, 286, 90, 26, G_MONEYB);
-    gui_ctl(w, "EDIT", "1", ES_AUTOHSCROLL | WS_TABSTOP, 210, 288, 40, 22, G_HOURS);
-    gui_ctl(w, "BUTTON", "+hours (host)", WS_TABSTOP, 254, 286, 86, 26, G_TIMEB);
-    gui_ctl(w, "STATIC", "faction", 0, 16, 322, 40, 18, 0);
-    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 58, 320, 36, 22, G_SIDE);
-    gui_ctl(w, "STATIC", "rank", 0, 100, 322, 28, 18, 0);
-    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 130, 320, 50, 22, G_RVAL);
-    gui_ctl(w, "BUTTON", "Set rank", WS_TABSTOP, 186, 318, 70, 26, G_RSET);
-    gui_ctl(w, "BUTTON", "Show ranks", WS_TABSTOP, 262, 318, 78, 26, G_RANKB);
-    gui_ctl(w, "STATIC", "skill 0-13", 0, 16, 354, 56, 18, 0);
-    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 74, 352, 36, 22, G_EXPI);
-    gui_ctl(w, "STATIC", "value", 0, 116, 354, 30, 18, 0);
-    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 148, 352, 50, 22, G_EXPV);
-    gui_ctl(w, "BUTTON", "Set skill", WS_TABSTOP, 204, 350, 70, 26, G_EXPB);
-    gui_ctl(w, "BUTTON", "Quests to log", WS_TABSTOP, 16, 384, 90, 26, G_QUESTS);
-    gui_ctl(w, "BUTTON", "Profile save", WS_TABSTOP, 112, 384, 90, 26, G_PSAVE);
-    gui_ctl(w, "BUTTON", "Profile load", WS_TABSTOP, 208, 384, 90, 26, G_PLOAD);
+    y2 = y1 + 110;
+    gui_panel(X - 4, y2, W + 8, 168, A_CHAR, "CHARACTER / WORLD");
+    gui_label(w, "$", X + 6, y2 + 33, 10); gui_ctl(w, "EDIT", "1000", ES_AUTOHSCROLL | WS_TABSTOP, X + 18, y2 + 34, 74, 22, G_MONEY, A_CHAR);
+    gui_ctl(w, "BUTTON", "Add money", WS_TABSTOP, X + 98, y2 + 31, 86, 28, G_MONEYB, A_CHAR);
+    gui_ctl(w, "EDIT", "1", ES_AUTOHSCROLL | WS_TABSTOP, X + 198, y2 + 34, 34, 22, G_HOURS, A_CHAR);
+    gui_ctl(w, "BUTTON", "+ hours", WS_TABSTOP, X + 238, y2 + 31, 92, 28, G_TIMEB, A_CHAR);
+    gui_label(w, "faction", X + 6, y2 + 65, 44); gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, X + 52, y2 + 66, 32, 22, G_SIDE, A_CHAR);
+    gui_label(w, "rank", X + 90, y2 + 65, 28); gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, X + 120, y2 + 66, 46, 22, G_RVAL, A_CHAR);
+    gui_ctl(w, "BUTTON", "Set rank", WS_TABSTOP, X + 172, y2 + 63, 74, 28, G_RSET, A_CHAR);
+    gui_ctl(w, "BUTTON", "Show ranks", WS_TABSTOP, X + 252, y2 + 63, 78, 28, G_RANKB, A_CHAR);
+    gui_label(w, "skill 0-13", X + 6, y2 + 97, 58); gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, X + 66, y2 + 98, 32, 22, G_EXPI, A_CHAR);
+    gui_label(w, "value", X + 104, y2 + 97, 32); gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, X + 138, y2 + 98, 46, 22, G_EXPV, A_CHAR);
+    gui_ctl(w, "BUTTON", "Set skill", WS_TABSTOP, X + 190, y2 + 95, 74, 28, G_EXPB, A_CHAR);
+    gui_ctl(w, "BUTTON", "Quests to log", WS_TABSTOP, X + 6, y2 + 130, 104, 28, G_QUESTS, A_CHAR);
+    gui_ctl(w, "BUTTON", "Save profile", WS_TABSTOP, X + 116, y2 + 130, 104, 28, G_PSAVE, A_CHAR);
+    gui_ctl(w, "BUTTON", "Load profile", WS_TABSTOP, X + 226, y2 + 130, 104, 28, G_PLOAD, A_CHAR);
     /* items */
-    gui_ctl(w, "BUTTON", "Items", BS_GROUPBOX, 356, 4, 328, 414, 0);
-    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 364, 24, 180, 22, G_FIND);
-    gui_ctl(w, "BUTTON", "Find by name", WS_TABSTOP, 550, 22, 126, 26, G_FINDB);
-    gui_ctl(w, "BUTTON", "Items the host has and I don't (guest)", WS_TABSTOP, 364, 52, 312, 26, G_HOSTB);
-    gui_ctl(w, "LISTBOX", "", WS_VSCROLL | LBS_NOTIFY | WS_TABSTOP, 364, 84, 312, 290, G_IT);
-    gui_ctl(w, "STATIC", "count", 0, 364, 386, 34, 18, 0);
-    gui_ctl(w, "EDIT", "1", ES_AUTOHSCROLL | WS_TABSTOP, 400, 384, 50, 22, G_CNT);
-    gui_ctl(w, "BUTTON", "Give me selected item", WS_TABSTOP, 458, 382, 218, 26, G_GIVE);
-    /* raw command + output */
-    y = 426;
-    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, 8, y, 590, 22, G_CMD);
-    gui_ctl(w, "BUTTON", "Run", WS_TABSTOP | BS_DEFPUSHBUTTON, 604, y - 2, 80, 26, G_CMDB);
-    g_gout = gui_ctl(w, "EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 8, y + 30, 676, 572 - y - 30 + 30, G_OUT);
-    gui_line("Admin menu. The box above runs any console command (help, cmd TEXT, exec FILE...). Double-click a player to go to them, an item to get it.");
+    gui_panel(R - 4, y0, RW + 8, y2 + 168 - y0, A_ITEMS, "ITEMS & CARS");
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, R + 6, y0 + 35, 190, 22, G_FIND, A_ITEMS);
+    gui_ctl(w, "BUTTON", "Find by name", WS_TABSTOP, R + 202, y0 + 32, 126, 28, G_FINDB, A_ITEMS);
+    gui_ctl(w, "BUTTON", "Items the host has and I don't (guest)", WS_TABSTOP, R + 6, y0 + 66, 322, 28, G_HOSTB, A_ITEMS);
+    gui_ctl(w, "LISTBOX", "", WS_VSCROLL | LBS_NOTIFY | WS_TABSTOP, R + 6, y0 + 102, 322, y2 - y0 - 46, G_IT, A_ITEMS);
+    gui_ctl(w, "BUTTON", "All vehicles", WS_TABSTOP, R + 6, y2 + 61, 100, 28, G_CARS, A_TELE);
+    gui_ctl(w, "BUTTON", "Spawn car here", WS_TABSTOP, R + 112, y2 + 61, 106, 28, G_BRINGCAR, A_TELE);
+    gui_ctl(w, "BUTTON", "Borrow host car", WS_TABSTOP, R + 224, y2 + 61, 104, 28, G_BORROW, A_TELE);
+    gui_ctl(w, "BUTTON", "Spawn list", WS_TABSTOP, R + 6, y2 + 95, 100, 28, G_SPAWNL, A_CMD);
+    gui_ctl(w, "BUTTON", "Spawn here", WS_TABSTOP, R + 112, y2 + 95, 106, 28, G_SPAWN, A_CMD);
+    gui_ctl(w, "BUTTON", "Return car", WS_TABSTOP, R + 224, y2 + 95, 104, 28, G_RETURN, A_TELE);
+    gui_label(w, "count", R + 6, y2 + 131, 36); gui_ctl(w, "EDIT", "1", ES_AUTOHSCROLL | WS_TABSTOP, R + 44, y2 + 132, 46, 22, G_CNT, A_ITEMS);
+    gui_ctl(w, "BUTTON", "Give me the selected item", WS_TABSTOP, R + 98, y2 + 129, 230, 28, G_GIVE, A_ITEMS);
+    /* command + output */
+    y3 = y2 + 176;
+    gui_panel(X - 4, y3, 702 - X + 4 - 4, 712 - y3 - 8, A_CMD, "CONSOLE");
+    gui_ctl(w, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, X + 6, y3 + 35, 592, 22, G_CMD, A_CMD);
+    gui_ctl(w, "BUTTON", "Run", WS_TABSTOP, X + 604, y3 + 32, 80, 28, G_CMDB, A_CMD);
+    g_gout = gui_ctl(w, "EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, X + 6, y3 + 66, 678, 712 - y3 - 8 - 74, G_OUT, A_CMD);
+    gui_line("Admin menu. The box above runs any console command (help, cmd TEXT, exec FILE...).");
+    gui_line("Double-click a player to go to them, an item to get it.");
     ShowWindow(w, SW_SHOWNOACTIVATE);
-    SetTimer(w, 1, 200, NULL);
+    SetTimer(w, 1, 80, NULL);
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && msg.hwnd == GetDlgItem(w, G_CMD)) { SendMessageA(w, WM_COMMAND, MAKEWPARAM(G_CMDB, BN_CLICKED), 0); continue; }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && msg.hwnd == GetDlgItem(w, G_FIND)) { SendMessageA(w, WM_COMMAND, MAKEWPARAM(G_FINDB, BN_CLICKED), 0); continue; }
@@ -1917,10 +2691,11 @@ static void move_ent(BYTE *e, const float *d)
     if (rb && !IsBadWritePtr(rb + 0xFC, 0x34)) {
         for (k = 0; k < 3; k++) ((float *)(rb + 0xFC))[k] += d[k];
         memset(rb + 0x118, 0, 12);                         /* no momentum carried over */
-        if (g_relink) g_relink(rb, NULL);
+        if (g_relink) __try { g_relink(rb, NULL); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("move: relink of %p faulted", (void *)e); }
     }
 }
 
+static int g_tp_quiet;
 static int local_teleport(const float *absp)
 {
     int p = V.clfocus(10), f4 = V.clfocus(4); BYTE *sv, *cl, *e; float cur[3], d[3];
@@ -1931,7 +2706,7 @@ static int local_teleport(const float *absp)
     sv = (BYTE *)V.sv_ent[p]; cl = (BYTE *)g_cl_ent[p];
     if (is_play(sv)) move_ent(sv, d);
     if (is_play(cl) && cl != sv) move_ent(cl, d);
-    aprint("teleport: player %d moved %.0f %.0f %.0f -> %.0f %.0f %.0f", p, cur[0], cur[1], cur[2], absp[0], absp[1], absp[2]);
+    if (!g_tp_quiet) aprint("teleport: player %d moved %.0f %.0f %.0f -> %.0f %.0f %.0f", p, cur[0], cur[1], cur[2], absp[0], absp[1], absp[2]);
     return 1;
 }
 
@@ -1958,6 +2733,7 @@ static void game_path(const char *rel, char *out)
     strcpy(out, g_ini); s = strrchr(out, 0x5C); strcpy(s ? s + 1 : out, rel);
 }
 static void profile_save_to(const char *path, const char *why);
+static void car_profile_save(const char *path); static void car_profile_load(const char *path);
 static void profile_save(const char *why)
 {
     char path[MAX_PATH]; profile_path(path); profile_save_to(path, why);
@@ -1974,11 +2750,14 @@ static void profile_save_to(const char *path_in, const char *why)
     }
     items[0] = 0;
     if (g_invitem)
-        for (i = 0; i < 0x190 && strlen(items) < sizeof items - 32; i++) {
+        for (i = 1; i < 0x190 && strlen(items) < sizeof items - 32; i++) {
             short sid = 0, cnt = 0; g_invitem((short)p, (short)i, &sid, &cnt);
             if (sid > 0 && cnt > 0) { sprintf(v, "%s%d:%d", n ? "," : "", sid, cnt); strcat(items, v); n++; }
         }
+    if (n == 0) { char old[16]; if (GetPrivateProfileStringA("profile", "items", "", old, sizeof old, path)) { logf("profile: inventory reads empty (%s) - kept the saved items", why); goto skip_items; } }
     WritePrivateProfileStringA("profile", "items", items, path);
+skip_items:
+    car_profile_save(path);
     aprint("profile: saved (%s): money %d, %d inventory entries -> %s", why, *(int *)(e + 0x1014C), n, path);
 }
 
@@ -1998,20 +2777,28 @@ static void profile_load(void)
         if (GetPrivateProfileStringA("profile", k, "", v, sizeof v, path)) ((float *)(e + 0x1A208))[i] = (float)atof(v);
     }
     GetPrivateProfileStringA("profile", "items", "", items, sizeof items, path);
-    if (g_invadd && g_invcount)
+    if (g_invadd && g_invitem) {   /* 0.16.21: totals per item kind, add what is missing, remove extra */
+        static int want[0x2000], have[0x2000]; int removed = 0;
+        memset(want, 0, sizeof want); memset(have, 0, sizeof have);
         for (t = strtok(items, ","); t; t = strtok(NULL, ",")) {
-            int sid = atoi(t), cnt = strchr(t, ':') ? atoi(strchr(t, ':') + 1) : 0, have;
-            if (sid <= 0 || cnt <= 0) continue;
-            have = g_invcount((short)p, (short)sid);
-            if (have < cnt) { g_invadd((short)p, (short)sid, (unsigned short)(cnt - have), 0); added++; }
+            int sid = atoi(t), cnt = strchr(t, ':') ? atoi(strchr(t, ':') + 1) : 0;
+            if (sid > 0 && sid < 0x2000 && cnt > 0) want[sid] += cnt;
         }
+        for (i = 1; i < 0x190; i++) { short sid = 0, cnt = 0; g_invitem((short)p, (short)i, &sid, &cnt); if (sid > 0 && sid < 0x2000 && cnt > 0) have[sid] += cnt; }
+        for (i = 1; i < 0x2000; i++) {
+            if (want[i] > have[i]) { g_invadd((short)p, (short)i, (unsigned short)(want[i] - have[i]), 0); added++; }
+            else if (want[i] < have[i] && g_invrem) { g_invrem((short)p, (short)i, (unsigned short)(have[i] - want[i]), 0); removed++; }
+        }
+        logf("profile: inventory made equal to the save: %d kinds added, %d kinds reduced", added, removed);
+    }
     aprint("profile: loaded: money %d, experience restored, %d item kinds topped up", *(int *)(e + 0x1014C), added);
+    if (*V.mode == 4) car_profile_load(path);
 }
 
 /* ---- save hook (vital lsmSaveFile) ---- */
 static int __cdecl my_lsmsave(char *name)
 {
-    static short hid[64]; static void *hsv[64], *hcl[64]; int n = 0, p, i, r, mode = *V.mode;
+    static short hid[128]; static void *hsv[128], *hcl[128]; int n = 0, p, i, r, mode = *V.mode;
     if (mode == 4) {
         if (g_prof_on) {
             char slot[MAX_PATH];
@@ -2042,12 +2829,17 @@ static int __cdecl my_lsmsave(char *name)
         w = *(short *)(e + 0x1A1D6);
         if (w > 0 && w < 4096 && n < 60) { hid[n] = (short)w; n++; }
     }
+    {   int nt = traffic_pids(hid + n, 120 - n), k, nc = nt;
+        for (k = 0; k < nc; k++) if (V.sv_ent[hid[n + k]] && *(DWORD *)((BYTE *)V.sv_ent[hid[n + k]] + 8) == 'ecar') { BYTE *c = (BYTE *)V.sv_ent[hid[n + k]]; short drv = *(short *)(c + 0xC60);
+            if (drv > 0 && drv <= 0xC00 && n + nt + 1 < 128 && V.sv_ent[drv] && !is_play((BYTE *)V.sv_ent[drv])) hid[n + nt++] = drv; }   /* its driver too */
+        n += nt;
+    }
     for (i = 0; i < n; i++) { hsv[i] = V.sv_ent[hid[i]]; hcl[i] = g_cl_ent[hid[i]]; V.sv_ent[hid[i]] = NULL; g_cl_ent[hid[i]] = NULL; }
     *V.mode = 1;
     r = g_lsm_body(name);
     *V.mode = mode;
     for (i = 0; i < n; i++) { V.sv_ent[hid[i]] = hsv[i]; g_cl_ent[hid[i]] = hcl[i]; }
-    logf("save: host saved '%s' in co-op (result %d), %d guest entities left out", name ? name : "?", r, n);
+    logf("save: host saved '%s' in co-op (result %d), %d guest/traffic entities left out", name ? name : "?", r, n);
     if (g_prof_on) { struct ext_cmd c; memset(&c, 0, sizeof c); c.h.magic = SYNC_MAGIC; c.h.kind = K_CMD; strcpy(c.text, "profile save"); sync_send(1, &c, sizeof c); }
     return r;
 }
@@ -2157,6 +2949,11 @@ static void ext_recv(int host, BYTE *b, int n)
     } else if (h->kind == 18) { if (!host) guest_vpos_rx(b, n);
     } else if (h->kind == 19) { tmoney_rx(host, b, n);
     } else if (h->kind == 20) { pinv_rx(host, b, n);
+    } else if (h->kind == 21) { reward_rx(host, b, n);
+    } else if (h->kind == 22) { carx_rx(host, b, n);
+    } else if (h->kind == 23) { if (host) spawn_rx(b, n);
+    } else if (h->kind == 24) { if (host) host_ncar_rx(b, n); else guest_ncar_rx(b, n);
+    } else if (h->kind == 25) { if (host) host_carin_rx(b, n);
     } else if (h->kind == 17) { if (host) host_sleep_rx(b, n);
     } else if (h->kind == K_CMD && n >= (int)sizeof(struct ext_cmd)) {
         struct ext_cmd *c = (struct ext_cmd *)b; c->text[sizeof c->text - 1] = 0;
@@ -2191,6 +2988,11 @@ static void admin_exec(char *line, int depth)
         aprint("quests (print active missions to the log) | cmd TEXT (game console command, e.g. cmd GET TIME)");
         aprint("profile save | profile load (guest character) | exec FILE (one command per line, 'wait MS')");
         aprint("give SID [COUNT] | finditem TEXT (item SIDs by name) | hostitems (guest: items the host has and you lack)");
+        aprint("toughness [X|auto] (host: enemies take 1/X damage; auto = 1 + 0.5 per extra player)");
+        aprint("cars [TEXT] (cars you can bring) | bringcar PID|TEXT (move that car next to you)");
+        aprint("drive [TEXT|PID] (guest: get in the nearest host car) | getout");
+        aprint("newcars [TEXT] (every vehicle in the game) | newcar SID|NAME (a new, unlocked one next to you)");
+        aprint("spawnlist [TEXT] | spawn NUMBER (make it next to you) | borrow [PID] (guest: take a host car) | returncar");
     } else if (!strcmp(cmd, "players")) {
         int p; for (p = 1; p < 4096; p++) {
             BYTE *x = (BYTE *)V.sv_ent[p], *c = (BYTE *)g_cl_ent[p]; float q[3];
@@ -2202,6 +3004,11 @@ static void admin_exec(char *line, int depth)
     } else if (!strcmp(cmd, "pos")) {
         float q[3]; if (!e) { aprint("no local player"); return; }
         abs_pos(e, q); aprint("me (pid %d) at %.1f %.1f %.1f", me, q[0], q[1], q[2]);
+    } else if (!strcmp(cmd, "maptp")) {
+        float q[3]; if (sscanf(line, "%*s %f %f", &q[0], &q[2]) != 2) { aprint("maptp X Z (teleport with a safe landing; the map window uses it)"); return; }
+        map_tp_start(q[0], q[2]);
+    } else if (!strcmp(cmd, "map")) {
+        aprint("map: press WORLD MAP in the admin menu");
     } else if (!strcmp(cmd, "tp")) {
         float q[3]; if (sscanf(line, "%*s %f %f %f", &q[0], &q[1], &q[2]) != 3) { aprint("tp X Y Z"); return; }
         local_teleport(q);
@@ -2249,6 +3056,29 @@ static void admin_exec(char *line, int depth)
         if (g_gamecon) r = g_gamecon(t);
         if (!r && g_vitalcon) g_vitalcon(t);
         aprint("cmd '%s' sent (game parser %s)", t, r ? "handled it" : "did not, passed to the engine");
+    } else if (!strcmp(cmd, "toughness")) {
+        if (!host) { aprint("toughness: host only (the host's world decides how much enemies take)"); return; }
+        if (!_stricmp(a1, "auto")) g_tough_set = 0.0f; else if (a1[0]) g_tough_set = (float)atof(a1);
+        aprint("enemy toughness now x%.2f (%s, %.0f player(s)) - enemies take 1/%.2f of the damage, head shots still kill",
+               tough_mult(), (g_tough_set >= 0 ? g_tough_set : g_tough_ini) > 0 ? "fixed" : "auto", coop_players(), tough_mult());
+    } else if (!strcmp(cmd, "spawnlist")) {
+        char *t = line + 9; while (*t == ' ') t++; spawn_list(t);
+    } else if (!strcmp(cmd, "spawn")) {
+        char *t = line + 5; while (*t == ' ') t++; spawn_cmd(t);
+    } else if (!strcmp(cmd, "borrow")) {
+        car_borrow(atoi(a1));
+    } else if (!strcmp(cmd, "returncar")) {
+        car_return();
+    } else if (!strcmp(cmd, "newcars")) {
+        char *t = line + 7; while (*t == ' ') t++; newcar_list(t);
+    } else if (!strcmp(cmd, "newcar")) {
+        char *t = line + 6; while (*t == ' ') t++; newcar_cmd(t);
+    } else if (!strcmp(cmd, "drive") || !strcmp(cmd, "getout") || !strcmp(cmd, "testkeys")) {
+        char *t = line + strlen(cmd); while (*t == ' ') t++; ncar_cmd(cmd, t);
+    } else if (!strcmp(cmd, "cars")) {
+        char *t = line + 4; while (*t == ' ') t++; cars_list(t);
+    } else if (!strcmp(cmd, "bringcar")) {
+        char *t = line + 8; while (*t == ' ') t++; car_bring(t);
     } else if (!strcmp(cmd, "give")) {
         give_item(atoi(a1), a2[0] ? atoi(a2) : 1);
     } else if (!strcmp(cmd, "finditem")) {
@@ -2272,14 +3102,104 @@ static void admin_exec(char *line, int depth)
     } else aprint("unknown command '%s' (help)", cmd);
 }
 
+typedef void (__cdecl *fn_smorig)(int smid, float *o);
+typedef int (__cdecl *fn_wtrace)(float *a, float *dir, float len, void *tr, short *ign, int x1, int *x2, int x3, int flags);
+static int g_tp_hold, g_tp_smid; static DWORD g_tp_t0, g_tp_loaded_t; static float g_tp_pos[3], g_tp_level;
+static int local_teleport(const float *absp);
+static int ground_at(float x, float z, float top, float *gy)
+{
+    static fn_wtrace tr; float a[3], dir[3] = { 0.0f, -1.0f, 0.0f }; BYTE buf[512]; int k, r = 0;
+    if (!tr) tr = (fn_wtrace)GetProcAddress(GetModuleHandleA("vital.dll"), "?wldTraceSegment@@YAHQAM0MPAUt_trace@@PAFHPAHHH@Z");
+    if (!tr) return 0;
+    for (k = 0; k < 2 && !r; k++) {                     /* absolute coordinates first, then window ones */
+        a[0] = x - (k && g_worigin ? g_worigin[0] : 0); a[1] = top - (k && g_worigin ? g_worigin[1] : 0); a[2] = z - (k && g_worigin ? g_worigin[2] : 0);
+        memset(buf, 0, sizeof buf);
+        __try { r = tr(a, dir, 60000.0f, buf, NULL, 0, NULL, 0, 0x204); } __except (EXCEPTION_EXECUTE_HANDLER) { r = 0; }
+        if (r) { *gy = top - *(float *)(buf + 0x10); if (!(*gy > top - 60001.0f && *gy < top)) r = 0; }
+    }
+    return r;
+}
+static void map_tp_start(float x, float z)
+{
+    static fn_smorig so; float o[3]; int col, row;
+    if (!g_map_cal || g_map_S <= 0) { aprint("map: the world is not calibrated yet - open the map once the game is loaded"); return; }
+    if (!so) so = (fn_smorig)GetProcAddress(GetModuleHandleA("vital.dll"), "?wldGetSmOrigin@@YAXHQAM@Z");
+    col = (int)floor((x - g_map_offx) / g_map_S + 0.5f); row = (int)floor((z - g_map_offz) / g_map_S + 0.5f);
+    if (col < 0 || row < 0 || col > 127 || row > 127 || !so) { aprint("map: that point is outside the world"); return; }
+    g_tp_smid = row * 128 + col + 1;
+    __try { so(g_tp_smid, o); } __except (EXCEPTION_EXECUTE_HANDLER) { o[1] = 0; }
+    g_tp_level = o[1];
+    g_tp_pos[0] = x; g_tp_pos[1] = o[1] + 2500.0f; g_tp_pos[2] = z;
+    g_tp_hold = 1; g_tp_t0 = GetTickCount(); g_tp_loaded_t = 0;
+    if (!local_teleport(g_tp_pos)) { g_tp_hold = 0; return; }
+    aprint("map: teleporting to %.0f %.0f (map part %d) - holding you in the air until it has loaded...", x, z, g_tp_smid);
+}
+static void map_tp_tick(void)
+{
+    static BYTE ***smp; DWORD now = GetTickCount(); int loaded;
+    if (!g_tp_hold) return;
+    if (!smp) smp = (BYTE ***)GetProcAddress(GetModuleHandleA("vital.dll"), "?SmPtr@@3PAPAVt_staticmesh@@A");
+    loaded = smp && g_tp_smid > 0 && g_tp_smid < 0x4000 && ((BYTE **)smp)[g_tp_smid] != NULL;
+    if (loaded && !g_tp_loaded_t) g_tp_loaded_t = now;
+    if ((g_tp_loaded_t && now - g_tp_loaded_t > 1500) || now - g_tp_t0 > 15000) {
+        float gy, q[3]; int ok = ground_at(g_tp_pos[0], g_tp_pos[2], g_tp_level + 30000.0f, &gy);
+        q[0] = g_tp_pos[0]; q[2] = g_tp_pos[2]; q[1] = ok ? gy + 90.0f : g_tp_level + 300.0f;
+        g_tp_hold = 0; g_tp_quiet = 1; local_teleport(q); g_tp_quiet = 0;
+        aprint("map: arrived at %.0f %.0f %.0f (%s)", q[0], q[1], q[2], ok ? "on the ground" : loaded ? "ground not found - use Unstuck if stuck" : "the map part did not load in 15 s");
+        return;
+    }
+    g_tp_quiet = 1; local_teleport(g_tp_pos); g_tp_quiet = 0;    /* stay up there, no falling */
+}
+static void map_game_tick(void)
+{
+    static DWORD t; static int cal_logged; DWORD now = GetTickCount(); int p, n = 0, me = V.clfocus(10);
+    if (!g_mapw || now - t < 400) return;
+    t = now;
+    if (!g_map_cal) {
+        HMODULE v = GetModuleHandleA("vital.dll"); float *cs = (float *)GetProcAddress(v, "?WldCellSize@@3MA");
+        fn_smorig so = (fn_smorig)GetProcAddress(v, "?wldGetSmOrigin@@YAXHQAM@Z"); float o[3], o1[3]; int ref = 30 * 128 + 10;
+        if (!cs || !so || !(*cs > 100.0f)) { if (!cal_logged++) logf("map: cell size not found (%p %p)", (void *)cs, (void *)so); return; }
+        __try { so(ref, o); so(1, o1); } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+        g_map_S = *cs; g_map_offx = o[0] - ((ref - 1) & 127) * *cs; g_map_offz = o[2] - ((ref - 1) >> 7) * *cs; g_map_cal = 1;
+        logf("map: cell size %.0f, offset %.0f %.0f (cell 1 centre %.0f %.0f %.0f)", g_map_S, g_map_offx, g_map_offz, o1[0], o1[1], o1[2]);
+        {   BYTE *e = local_player(); if (e) { float a[3]; abs_pos(e, a);
+            logf("map: me at %.0f %.0f %.0f, my map part %d, the formula says %d", a[0], a[1], a[2], (int)*(short *)(e + 0x16),
+                 (int)floor((a[2] - g_map_offz) / g_map_S + 0.5f) * 128 + (int)floor((a[0] - g_map_offx) / g_map_S + 0.5f) + 1); } }
+    }
+    for (p = 1; p < 4096 && n < 96; p++) {
+        BYTE *x = (BYTE *)V.sv_ent[p]; DWORD ty; float a[3];
+        if ((!x || IsBadReadPtr(x, 0x30)) && g_cl_ent) x = (BYTE *)g_cl_ent[p];
+        if (!x || IsBadReadPtr(x, 0x30)) continue;
+        ty = *(DWORD *)(x + 8);
+        if (is_play(x)) { abs_pos(x, a); g_mdot[n].x = a[0]; g_mdot[n].z = a[2]; g_mdot[n].pid = p; g_mdot[n].kind = p == me ? 0 : 1; n++; }
+        else if (is_vehicle_type(ty) && n < 80) { abs_pos(x, a); g_mdot[n].x = a[0]; g_mdot[n].z = a[2]; g_mdot[n].pid = p; g_mdot[n].kind = 2; n++; }
+    }
+    {   int i, j; for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) if (g_mdot[j].kind > g_mdot[i].kind) { struct map_dot t2 = g_mdot[i]; g_mdot[i] = g_mdot[j]; g_mdot[j] = t2; } }
+    g_nmdot = n;
+}
 static void admin_tick(int ready)
 {
-    static DWORD wait_until; static int autoexec_done;
+    static DWORD wait_until, st_t; static int autoexec_done;
     char line[256];
+    if (ready) { map_game_tick(); map_tp_tick(); }
+    if (g_gui_on && GetTickCount() - st_t > 500) {     /* 0.16.13: admin menu header */
+        BYTE *e = ready ? local_player() : NULL; int p, n = 0; st_t = GetTickCount();
+        if (e) {
+            for (p = 1; p < 4096; p++) { BYTE *x = (BYTE *)V.sv_ent[p]; if (!is_play(x) && g_cl_ent) x = (BYTE *)g_cl_ent[p]; if (is_play(x)) n++; }
+            g_st_pid = V.clfocus(10); g_st_money = *(int *)(e + 0x1014C); g_st_players = n;
+            g_st_tough = *V.mode == 3 ? tough_mult() : 0.0f;
+        }
+        g_st_ready = e != NULL;
+    }
     if (ready && !autoexec_done) {
         char path[MAX_PATH], *s; autoexec_done = 1;
-        strcpy(path, g_ini); s = strrchr(path, '\\'); strcpy(s ? s + 1 : path, "coop_autoexec.txt");
-        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) admin_push("exec coop_autoexec.txt");
+        const char *role = *V.mode == 4 ? "coop_autoexec_guest.txt" : "coop_autoexec_host.txt";
+        strcpy(path, g_ini); s = strrchr(path, '\\'); strcpy(s ? s + 1 : path, role);
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) { char c2[64]; sprintf(c2, "exec %s", role); admin_push(c2); }
+        else {
+            strcpy(path, g_ini); s = strrchr(path, '\\'); strcpy(s ? s + 1 : path, "coop_autoexec.txt");
+            if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) admin_push("exec coop_autoexec.txt");
+        }
     }
     while (GetTickCount() >= wait_until) {
         int got = 0;
@@ -2312,6 +3232,8 @@ static void install_015(BYTE *g, int host)
     if (!g_invitem) g_invitem = (fn_invitem)GetProcAddress(v, "?stInventoryGetItem@@YAXFFPAF0@Z");
     g_invcount = (fn_invcount)GetProcAddress(v, "stInventoryItemCount");
     if (!g_invcount) g_invcount = (fn_invcount)GetProcAddress(v, "?stInventoryItemCount@@YAHFF@Z");
+    g_invrem = (fn_invadd)GetProcAddress(v, "stInventoryRemove");
+    if (!g_invrem) g_invrem = (fn_invadd)GetProcAddress(v, "?stInventoryRemove@@YAXFFGH@Z");
     g_invadd = (fn_invadd)GetProcAddress(v, "stInventoryAdd");
     if (!g_invadd) g_invadd = (fn_invadd)GetProcAddress(v, "?stInventoryAdd@@YAXFFGH@Z");
     g_msgout = (fn_msgout)GetProcAddress(v, "msgSendOutside");
@@ -2805,7 +3727,10 @@ static void __cdecl guest_use_nosv(int pid, BYTE *pl)
         if (qfm_blocked(pid)) return;
         if (g_loot_pid == pid && g_loot_have) { g_loot_open = 1; loot_show(); } else loot_request(pid, 1);
     } else if (code == 3) guest_talk(pid, sid);
-    else if (code == 5 || code == 6 || code == 8) { if (logs < 60) logf("guest: the host's vehicle %d cannot be used by a guest yet", pid); }
+    else if (code == 5 || code == 6 || code == 8) {           /* 0.16.22: drive it through the host's own vehicle code */
+        if (ncar_on() && is_host_car(pid)) { if (code == 6) aprint("car: the trunk of a host car opens on the host only"); else ncar_request(pid, 2); }
+        else if (logs < 60) logf("guest: the host's vehicle %d cannot be used (share_cars=0?)", pid);
+    }
 }
 static __declspec(naked) void sm_nosv_stub(void)
 {
@@ -3342,7 +4267,7 @@ struct ext_vpos { struct ext_hdr h; int n; struct { short pid; DWORD type; float
 #pragma pack(pop)
 static int is_vehicle_type(DWORD t)
 {
-    static const DWORD v[] = { 'ecar','ehel','epln','eshp','etnk','ntnk','ecrt','taxi' }; int i;
+    static const DWORD v[] = { 'ecar','ehel','epln','eshp','etnk','ntnk','taxi' }; int i;   /* 0.16.18: 'ecrt' is a creature */
     for (i = 0; i < (int)(sizeof v / sizeof *v); i++) if (t == v[i]) return 1;
     if (!g_ischild_tried) { g_ischild_tried = 1; g_ischild = (fn_ischild)GetProcAddress(GetModuleHandleA("vital.dll"), "?pwIsTypeChildOf@@YAHHH@Z"); }
     return g_ischild && (g_ischild((int)t, 'ecar') || g_ischild((int)t, 'ehel') || g_ischild((int)t, 'eshp'));
@@ -3412,6 +4337,7 @@ static void host_sleep_rx(BYTE *b, int n)
 }
 static void guest_trade_tick(void);
 static void guest_tmoney_tick(void);
+static void guest_car_tick(void);
 static void guest_pause_tick(void);
 static void guest_misc_tick(void)
 {
@@ -3434,6 +4360,8 @@ static void guest_misc_tick(void)
     }
     guest_trade_tick();
     guest_tmoney_tick();
+    guest_car_tick();
+    guest_drive_tick();
     guest_pause_tick();
     guest_hold_tick();
 }
@@ -3816,7 +4744,11 @@ static void sid_name(int sid, char *out)
     out[0] = 0;
     if (!g_sidname) g_sidname = (fn_sidname)GetProcAddress(GetModuleHandleA("vital.dll"), "sidGetName");
     if (!g_sidname) g_sidname = (fn_sidname)GetProcAddress(GetModuleHandleA("vital.dll"), "?sidGetName@@YAXHPAD@Z");
-    if (g_sidname && sid > 0 && sid < 0x2000) __try { g_sidname(sid, out); } __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; }
+    if (g_sidname && sid > 0 && sid < 0x2000) {   /* 0.16.21: never let the engine write into a small caller buffer */
+        static char big[1024]; big[0] = 0;
+        __try { g_sidname(sid, big); } __except (EXCEPTION_EXECUTE_HANDLER) { big[0] = 0; }
+        big[sizeof big - 1] = 0; strncpy(out, big, 63);
+    }
     out[63] = 0;
 }
 static void pinv_request(void)
@@ -3832,6 +4764,7 @@ static void give_item(int sid, int cnt)
     if (!g_invadd || sid <= 0 || sid >= 0x2000 || cnt <= 0 || cnt > 999) { aprint("give SID [COUNT 1-999]"); return; }
     sid_name(sid, nm);
     if (!nm[0]) { aprint("give: no item with SID %d", sid); return; }
+    if (sid_is_car_papers(sid)) { aprint("give: %d '%s' is a car's papers, not a car (and crashes the inventory). Use the Cars buttons: cars / bringcar", sid, nm); return; }
     g_invadd((short)me, (short)sid, (unsigned short)cnt, 0);
     aprint("give: %d x %d '%s' added to your inventory (pid %d)", cnt, sid, nm, me);
 }
@@ -3842,7 +4775,7 @@ static void find_item(const char *txt)
     for (sid = 1; sid < 0x2000 && found < 60; sid++) {
         sid_name(sid, nm); if (!nm[0]) continue;
         strcpy(lo, nm); _strlwr(lo);
-        if (!key[0] || strstr(lo, key)) { aprint("  SID %d  %s", sid, nm); found++; }
+        if ((!key[0] || strstr(lo, key)) && !sid_is_car_papers(sid)) { aprint("  SID %d  %s", sid, nm); found++; }
     }
     aprint("finditem: %d match(es)%s", found, found >= 60 ? " (first 60 shown)" : "");
 }
@@ -3876,9 +4809,1046 @@ static void install_01612(BYTE *g, int host)
     void **slot = NULL;
     if (!host && GetPrivateProfileIntA("coop", "guest_pays_vendors", 1, g_ini)) {
         slot = find_iat(GetModuleHandleA(NULL), "game.dll", "?gameChangeAmountOfMoney@@YAXHMHM@Z");
+        if (!slot) {                                      /* 0.16.13: Xenus.exe imports it by ordinal (72) */
+            void *fn = (void *)GetProcAddress((HMODULE)g, "?gameChangeAmountOfMoney@@YAXHMHM@Z");
+            if (!fn) fn = (void *)GetProcAddress((HMODULE)g, "gameChangeAmountOfMoney");
+            slot = find_iat_ord(GetModuleHandleA(NULL), "game.dll", 72);
+            if (slot && (!fn || *slot != fn)) { logf("0.16.13: game.dll ordinal 72 in Xenus.exe is %p, not gameChangeAmountOfMoney %p - not hooked", *slot, fn); slot = NULL; }
+        }
         if (slot) o_chmoney = (fn_chmoney)patch_iat(slot, (void *)my_chmoney);
     }
     logf("0.16.12: guest pays vendors %s; admin give/finditem/hostitems ready", host ? "(guest only)" : (slot ? "on" : "NOT hooked"));
+}
+
+/* 0.16.16 host crash: t_mhitman::UpdateEnemyInfo (+0x48B75) and t_robot's (+0x76A25) call each enemy's
+ * IsSensible (vtable +0xF8) for every unit in the side's enemy list. An entry whose object was removed
+ * (a guest re-joining / reloading) is a dangling pointer: the call went into t_entity::readLinkto and
+ * crashed. The 8 bytes "mov edx,[ecx]; call [edx+0F8h]" become a call to a check: an enemy counts only
+ * if it is still sv_ent[its pid]. */
+static int g_enemy_bad;
+static int __cdecl enemy_ok(BYTE *e)
+{
+    int pid;
+    if (!e || IsBadReadPtr(e, 0x940)) { g_enemy_bad++; return 0; }
+    pid = *(short *)(e + 0x14);
+    if (pid <= 0 || pid >= 4096 || (BYTE *)V.sv_ent[pid] != e) { g_enemy_bad++; return 0; }
+    {   /* 0.16.18: the same address can hold a NEW object of another kind (not a unit): its slot +0xF8 is
+         * then vital's t_entity::readLinkto, which crashed. A unit's IsSensible is game.dll code. */
+        BYTE **vt = *(BYTE ***)e, *f, *g = g_game_base;
+        if (!g || IsBadReadPtr(vt, 0xFC) || (f = vt[0xF8 / 4], f < g || f >= g + 0x200000)) { g_enemy_bad++; return 0; }
+    }
+    return 1;
+}
+__declspec(naked) static void enemy_guard(void)
+{
+    __asm {
+        push ecx
+        push ecx
+        call enemy_ok
+        add esp, 4
+        pop ecx
+        test eax, eax
+        jz bad
+        mov edx, dword ptr [ecx]
+        jmp dword ptr [edx + 0F8h]
+    bad:
+        xor eax, eax
+        ret
+    }
+}
+static int patch_enemy_site(BYTE *at)
+{
+    static const BYTE want[] = { 0x8B, 0x11, 0xFF, 0x92, 0xF8, 0x00, 0x00, 0x00 };
+    DWORD old;
+    if (memcmp(at, want, sizeof want)) return 0;
+    VirtualProtect(at, 8, PAGE_EXECUTE_READWRITE, &old);
+    at[0] = 0xE8; *(int *)(at + 1) = (int)((BYTE *)enemy_guard - (at + 5)); at[5] = 0x90; at[6] = 0x90; at[7] = 0x90;
+    VirtualProtect(at, 8, old, &old); FlushInstructionCache(GetCurrentProcess(), at, 8);
+    return 1;
+}
+/* 0.16.16 guest crash: Xenus.exe GetSidData/HUD read an item's icon with sidGetSmallModel and stop the game
+ * ("Model not found") when the model is missing (a car's photo item, i_photo_hummer_gray, that the game has
+ * no icon for). A missing icon becomes the game's empty one. */
+typedef void (__cdecl *fn_smallmdl)(int sid, char *out);
+typedef int (__cdecl *fn_rf2id)(char *name);
+static fn_smallmdl o_smallmdl; static fn_rf2id g_rf2id;
+static void __cdecl my_smallmdl(int sid, char *out)
+{
+    static int logs;
+    o_smallmdl(sid, out);
+    if (out && out[0] && g_rf2id && g_rf2id(out) == -1) {
+        if (logs++ < 20) logf("item %d: icon '%s' does not exist - using the empty icon (the game would stop here)", sid, out);
+        strcpy(out, "inventory\\i_empty.rf2");
+    }
+}
+static void install_01616(BYTE *g, int host)
+{
+    int a = 0, b = 0; void **slot; HMODULE v = GetModuleHandleA("vital.dll"), vr = GetModuleHandleA("verender2.dll"); void *fn;
+    if (host && GetPrivateProfileIntA("coop", "guard_enemy_lists", 1, g_ini)) { a = patch_enemy_site(g + 0x48B75); b = patch_enemy_site(g + 0x76A25); }
+    g_rf2id = vr ? (fn_rf2id)GetProcAddress(vr, "VE_GetRF2Id") : NULL;
+    if (!g_rf2id && vr) g_rf2id = (fn_rf2id)GetProcAddress(vr, "_VE_GetRF2Id");
+    fn = v ? (void *)GetProcAddress(v, "sidGetSmallModel") : NULL;
+    if (!fn && v) fn = (void *)GetProcAddress(v, "?sidGetSmallModel@@YAXHPAD@Z");
+    slot = find_iat(GetModuleHandleA(NULL), "vital.dll", "?sidGetSmallModel@@YAXHPAD@Z");
+    if (!slot) slot = find_iat_ord(GetModuleHandleA(NULL), "vital.dll", 1062);
+    if (slot && fn && *slot == fn && g_rf2id) o_smallmdl = (fn_smallmdl)patch_iat(slot, (void *)my_smallmdl); else slot = NULL;
+    logf("0.16.16: AI enemy-list guard %s, missing item icon guard %s", host ? (a && b ? "on" : a || b ? "partly on" : "NOT on (bytes differ)") : "(host only)", slot ? "on" : "NOT on");
+}
+
+/* 0.16.16: quest rewards for every player. Rewards are paid in dialogs (dlgQAFinished): money is added to the
+ * talking player (+0xAA006 "add [eax+1014Ch],edi"), items are given with stInventoryAdd(clGetFocus(10), sid,
+ * count, 0) (+0xA9C47). A dialog runs on the PC of the player who talks, so only that player got them.
+ * Both spots now also send the reward (K_REWARD 21) to the others: the host applies it to its own player and
+ * passes it on to every guest; a guest applies it to its own player. Each packet goes out 3 times; the
+ * receiver keeps the last 32 (origin, seq) pairs and ignores repeats and its own. */
+#define K_REWARD 21
+#pragma pack(push, 1)
+struct ext_reward { struct ext_hdr h; DWORD origin; int type, a, b; };   /* type 1 money a; type 2 item a x b */
+#pragma pack(pop)
+static int g_rew_on; static DWORD g_rew_origin, g_rew_seq;
+static void reward_send(int host, int type, int a, int b, DWORD origin, DWORD seq)
+{
+    struct ext_reward m; int k;
+    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_REWARD; m.h.seq = seq; m.origin = origin; m.type = type; m.a = a; m.b = b;
+    for (k = 0; k < 3; k++) sync_send(host, &m, sizeof m);
+}
+static void reward_share(int type, int a, int b)
+{
+    if (!g_rew_on || g_sync == INVALID_SOCKET) return;
+    if (!g_rew_origin) g_rew_origin = GetCurrentProcessId() ^ (GetTickCount() << 12);
+    reward_send(g_am_host, type, a, b, g_rew_origin, ++g_rew_seq);
+    logf("%s: quest reward shared with the other players: %s %d%s", g_am_host ? "host" : "guest", type == 1 ? "money" : "item", a,
+         type == 2 ? "" : "");
+}
+static void reward_rx(int host, BYTE *b, int n)
+{
+    struct ext_reward *m = (struct ext_reward *)b; static DWORD seen_o[32], seen_s[32]; static int ns; int k, me = V.clfocus(10); BYTE *e;
+    if (n < (int)sizeof *m || !g_rew_on) return;
+    if (g_rew_origin && m->origin == g_rew_origin) return;           /* our own, passed back by the host */
+    for (k = 0; k < 32; k++) if (seen_o[k] == m->origin && seen_s[k] == m->h.seq) return;
+    seen_o[ns % 32] = m->origin; seen_s[ns % 32] = m->h.seq; ns++;
+    e = local_player();
+    if (m->type == 1 && e && m->a > 0 && m->a < 10000000) {
+        *(int *)(e + 0x1014C) += m->a;
+        logf("%s: quest reward from the other player: money +%d, now %d", host ? "host" : "guest", m->a, *(int *)(e + 0x1014C));
+        aprint("quest reward shared: +%d money", m->a);
+    } else if (m->type == 2 && g_invadd && m->a > 0 && m->a < 0x2000 && m->b > 0 && m->b < 1000) {
+        char nm[256]; sid_name(m->a, nm);
+        g_invadd((short)me, (short)m->a, (unsigned short)m->b, 0);
+        logf("%s: quest reward from the other player: item %d x%d (%s)", host ? "host" : "guest", m->a, m->b, nm);
+        aprint("quest reward shared: %d x %s", m->b, nm[0] ? nm : "item");
+    } else return;
+    if (host) reward_send(1, m->type, m->a, m->b, m->origin, m->h.seq);   /* pass it on to every guest */
+}
+static void __cdecl reward_money_c(int amount) { if (amount > 0) reward_share(1, amount, 0); }
+__declspec(naked) static void reward_money_stub(void)
+{
+    __asm {
+        add dword ptr [eax + 1014Ch], edi
+        pushad
+        pushfd
+        push edi
+        call reward_money_c
+        add esp, 4
+        popfd
+        popad
+        ret
+    }
+}
+static void __cdecl reward_item(short pid, short sid, unsigned short cnt, int flag)
+{
+    if (g_invadd) g_invadd(pid, sid, cnt, flag);
+    if (sid > 0 && cnt > 0) reward_share(2, sid, cnt);
+}
+static void install_rewards(BYTE *g)
+{
+    static const BYTE money_at[] = { 0x01, 0xB8, 0x4C, 0x01, 0x01, 0x00 };
+    BYTE *m = g + 0xAA006, *it = g + 0xA9C47; DWORD old; int okm = 0, oki = 0;
+    g_rew_on = GetPrivateProfileIntA("coop", "share_quest_rewards", 1, g_ini);
+    if (!g_rew_on) { logf("0.16.16: quest rewards are not shared (share_quest_rewards=0)"); return; }
+    if (!memcmp(m, money_at, sizeof money_at)) {
+        VirtualProtect(m, 6, PAGE_EXECUTE_READWRITE, &old);
+        m[0] = 0xE8; *(int *)(m + 1) = (int)((BYTE *)reward_money_stub - (m + 5)); m[5] = 0x90;
+        VirtualProtect(m, 6, old, &old); FlushInstructionCache(GetCurrentProcess(), m, 6); okm = 1;
+    }
+    if (g_invadd && it[0] == 0xFF && it[1] == 0x15 && !IsBadReadPtr(*(void ***)(it + 2), 4) && **(void ***)(it + 2) == (void *)g_invadd) {
+        VirtualProtect(it, 6, PAGE_EXECUTE_READWRITE, &old);
+        it[0] = 0xE8; *(int *)(it + 1) = (int)((BYTE *)reward_item - (it + 5)); it[5] = 0x90;
+        VirtualProtect(it, 6, old, &old); FlushInstructionCache(GetCurrentProcess(), it, 6); oki = 1;
+    }
+    logf("0.16.16: quest rewards shared with every player: money %s, items %s", okm ? "on" : "NOT hooked", oki ? "on" : "NOT hooked");
+}
+
+/* 0.16.16: the guest's car is kept. The guest drives its own local copies of the map's cars (the host's can
+ * not be driven from a guest yet), so after a save / re-join its PC rebuilt the world and the car was back
+ * where the map puts it. The car the guest last used (VehicleUse hook, or the car its player sits in) is
+ * remembered every 5 s: model (t_car::GetCarModelName), position, angles. The co-op profile stores it
+ * ([car] in coop_profile.ini / the save's .ini); after a profile load the guest's own car of that model
+ * nearest to the stored spot is moved back there (retried for 60 s while the world fills in). */
+typedef int (__fastcall *fn_carmodel)(void *self, void *edx, char *out);
+static fn_carmodel g_carmodel; static int g_mycar, g_car_have, g_car_restore; static DWORD g_car_restore_t;
+static char g_car_model[64], g_car_restore_model[64]; static float g_car_pos[3], g_car_ang[3], g_car_rpos[3], g_car_rang[3];
+static int car_model(BYTE *e, char *out)
+{
+    static void *ce[256]; static char cn[256][64]; int h = (int)(((DWORD)(INT_PTR)e >> 4) & 255);
+    out[0] = 0;
+    if (e && ce[h] == e && cn[h][0]) { strcpy(out, cn[h]); return 1; }   /* 0.16.18: it does not always answer twice */
+    if (!g_carmodel) { HMODULE g = GetModuleHandleA("game.dll"); if (g) g_carmodel = (fn_carmodel)GetProcAddress(g, "?GetCarModelName@t_car@@QAEHPAD@Z"); }
+    if (!g_carmodel || !e || IsBadReadPtr(e, 0x940)) return 0;
+    if (!g_ischild || !(*(DWORD *)(e + 8) == 'ecar' || *(DWORD *)(e + 8) == 'taxi' || g_ischild((int)*(DWORD *)(e + 8), 'ecar'))) return 0;   /* 0.16.18 */
+    {   /* 0.16.21: the game writes up to 0x200 bytes (model + ":+driver(0,PORT_driver_seat_a)" + light and smoke
+         * strings). Callers pass char[64]: a car with a driver overflowed the stack and the /GS check killed the
+         * game with no exception and no crash.txt (Salty, right after "my car is"). Big buffer, keep only the
+         * model part (up to the first ':'), and leave the game's own "model changed" cache byte (+0x10CC) as it was. */
+        static char big[2048]; BYTE keep = e[0x10CC]; char *c;
+        big[0] = 0;
+        __try { e[0x10CC] = 0xFF; g_carmodel(e, NULL, big); } __except (EXCEPTION_EXECUTE_HANDLER) { big[0] = 0; }
+        e[0x10CC] = keep;
+        big[sizeof big - 1] = 0;
+        if ((c = strchr(big, ':')) != NULL) *c = 0;
+        strncpy(out, big, 63);
+    }
+    out[63] = 0;
+    if (out[0]) { ce[h] = e; strcpy(cn[h], out); }
+    return out[0] != 0;
+}
+static int own_vehicle(int p)
+{
+    BYTE *e = (p > 0 && p < 4096) ? (BYTE *)V.sv_ent[p] : NULL;
+    return e && !IsBadReadPtr(e, 0x940) && is_vehicle_type(*(DWORD *)(e + 8)) && (!g_cl_ent || !g_cl_ent[p] || g_cl_ent[p] == (void *)e || p > 0xC00);
+}
+static void guest_car_tick(void)
+{
+    static DWORD last; static int logs; DWORD now = GetTickCount(); BYTE *me = local_player(), *e; char m[64]; int k;
+    if (now - last < 5000) return;
+    last = now;
+    if (g_mycar_used && own_vehicle(g_mycar_used)) g_mycar = g_mycar_used;
+    if (me) { int in = *(short *)(me + 0x101CE); if (in > 0 && in < 4096 && own_vehicle(in)) g_mycar = in; }
+    if (g_mycar && own_vehicle(g_mycar) && car_model(e = (BYTE *)V.sv_ent[g_mycar], m)) {
+        float a[3]; abs_pos(e, a);
+        if (!g_car_have || strcmp(m, g_car_model) || fabs(a[0] - g_car_pos[0]) + fabs(a[2] - g_car_pos[2]) > 50.0f) {
+            if (logs++ < 10 || strcmp(m, g_car_model)) logf("guest: my car is %d '%s' at %.0f %.0f %.0f", g_mycar, m, a[0], a[1], a[2]);
+            strcpy(g_car_model, m); for (k = 0; k < 3; k++) { g_car_pos[k] = a[k]; g_car_ang[k] = ((float *)(e + 0x2C))[k]; }
+            g_car_have = 1;
+        }
+    }
+    if (g_car_restore && me && *(short *)(me + 0x101CE) > 0) {   /* 0.16.19: the load already put us in our car */
+        g_car_restore = 0;
+        logf("guest: I am already in car %d after loading - not moving any car", *(short *)(me + 0x101CE));
+    }
+    if (g_car_restore && now - g_car_restore_t < 60000) {
+        int p, best = 0; float bd = 1e30f;
+        for (p = 1; p < 4096; p++) {
+            float a[3], d;
+            if (!own_vehicle(p) || !car_model((BYTE *)V.sv_ent[p], m) || _stricmp(m, g_car_restore_model)) continue;
+            abs_pos((BYTE *)V.sv_ent[p], a);
+            d = (a[0] - g_car_rpos[0]) * (a[0] - g_car_rpos[0]) + (a[2] - g_car_rpos[2]) * (a[2] - g_car_rpos[2]);
+            if (d < bd) { bd = d; best = p; }
+        }
+        if (best) {
+            float a[3], d[3]; e = (BYTE *)V.sv_ent[best]; abs_pos(e, a);
+            for (k = 0; k < 3; k++) d[k] = g_car_rpos[k] - a[k];
+            d[1] += 30.0f;                                  /* a little above the ground it stood on */
+            if (bd > 100.0f * 100.0f) move_ent(e, d);
+            for (k = 0; k < 3; k++) if (g_car_rang[k] > -20.0f && g_car_rang[k] < 20.0f) ((float *)(e + 0x2C))[k] = g_car_rang[k];
+            g_mycar = best; g_car_restore = 0;
+            logf("guest: my car '%s' (%d) put back where I left it (it was %.0f units away)", g_car_restore_model, best, (float)sqrt(bd));
+            aprint("your car (%s) is back where you left it", g_car_restore_model);
+        }
+    } else if (g_car_restore) {
+        g_car_restore = 0;
+        logf("guest: my car '%s' was not found here - not restored", g_car_restore_model);
+        aprint("your car (%s) could not be found in this world", g_car_restore_model);
+    }
+}
+static void car_profile_save(const char *path)
+{
+    char v[200];
+    if (!g_car_have) return;
+    WritePrivateProfileStringA("car", "model", g_car_model, path);
+    sprintf(v, "%.1f %.1f %.1f %.4f %.4f %.4f", g_car_pos[0], g_car_pos[1], g_car_pos[2], g_car_ang[0], g_car_ang[1], g_car_ang[2]);
+    WritePrivateProfileStringA("car", "where", v, path);
+}
+static void car_profile_load(const char *path)
+{
+    char v[200];
+    if (!GetPrivateProfileIntA("coop", "guest_keeps_car", 1, g_ini)) return;
+    if (!GetPrivateProfileStringA("car", "model", "", g_car_restore_model, sizeof g_car_restore_model, path)) return;
+    { char *c = strchr(g_car_restore_model, ':'); if (c) *c = 0; }   /* 0.16.21: older saves kept ":+driver" */
+    GetPrivateProfileStringA("car", "where", "", v, sizeof v, path);
+    if (sscanf(v, "%f %f %f %f %f %f", &g_car_rpos[0], &g_car_rpos[1], &g_car_rpos[2], &g_car_rang[0], &g_car_rang[1], &g_car_rang[2]) != 6) return;
+    g_car_restore = 1; g_car_restore_t = GetTickCount();
+    strcpy(g_car_model, g_car_restore_model); memcpy(g_car_pos, g_car_rpos, sizeof g_car_pos); memcpy(g_car_ang, g_car_rang, sizeof g_car_ang); g_car_have = 1;
+    logf("guest: profile has my car '%s' at %.0f %.0f %.0f - putting it back", g_car_restore_model, g_car_rpos[0], g_car_rpos[1], g_car_rpos[2]);
+}
+
+/* 0.16.17: cars in the admin menu. The game has no way to make a new car from the console, and a car's
+ * "photo" item (its papers, e.g. i_photo_hummer_gray) is not a car - giving one crashed the inventory. So
+ * the menu lists the cars this player can drive (guest: its own copies; host: the host's) and moves the
+ * chosen one next to the player who asked. "cars [TEXT]" lists, "bringcar PID|TEXT" brings. */
+static int car_usable(int p)
+{
+    BYTE *e;
+    if (*V.mode == 4) return own_vehicle(p);
+    e = (p > 0 && p < 4096) ? (BYTE *)V.sv_ent[p] : NULL;
+    return e && !IsBadReadPtr(e, 0x940) && is_vehicle_type(*(DWORD *)(e + 8));
+}
+static void cars_list(const char *filter)
+{
+    BYTE *me = local_player(); float mp[3] = { 0, 0, 0 }; int p, n = 0; char m[64], lo[64], key[64];
+    if (me) abs_pos(me, mp);
+    strncpy(key, filter ? filter : "", 63); key[63] = 0; _strlwr(key);
+    for (p = 1; p < 4096 && n < 80; p++) {
+        float a[3]; char nm[5];
+        if (!car_usable(p)) continue;
+        if (!car_model((BYTE *)V.sv_ent[p], m)) { tname(*(DWORD *)((BYTE *)V.sv_ent[p] + 8), nm); sprintf(m, "(%s)", nm); }
+        strcpy(lo, m); _strlwr(lo);
+        if (key[0] && !strstr(lo, key)) continue;
+        abs_pos((BYTE *)V.sv_ent[p], a);
+        aprint("  CAR %d  %s  %.0f m away", p, m, sqrt((a[0] - mp[0]) * (a[0] - mp[0]) + (a[2] - mp[2]) * (a[2] - mp[2])) / 100.0);
+        n++;
+    }
+    aprint("cars: %d you can bring%s. Pick one and press 'Bring car here' (or: bringcar PID)", n, n >= 80 ? " (first 80)" : "");
+}
+static void car_bring(const char *arg)
+{
+    BYTE *me = local_player(), *e; float mp[3], a[3], d[3], yaw; int p = atoi(arg), k, best = 0; char m[64], lo[64], key[64];
+    if (!me) { aprint("bringcar: no local player"); return; }
+    abs_pos(me, mp);
+    if (p <= 0) {                                         /* by name: the nearest one */
+        float bd = 1e30f; strncpy(key, arg, 63); key[63] = 0; _strlwr(key);
+        for (k = 1; k < 4096; k++) {
+            if (!car_usable(k) || !car_model((BYTE *)V.sv_ent[k], m)) continue;
+            strcpy(lo, m); _strlwr(lo); if (key[0] && !strstr(lo, key)) continue;
+            abs_pos((BYTE *)V.sv_ent[k], a);
+            if ((a[0] - mp[0]) * (a[0] - mp[0]) + (a[2] - mp[2]) * (a[2] - mp[2]) < bd) { bd = (a[0] - mp[0]) * (a[0] - mp[0]) + (a[2] - mp[2]) * (a[2] - mp[2]); best = k; }
+        }
+        p = best;
+    }
+    if (!car_usable(p)) { aprint("bringcar: %s is not a car you can bring here (list them with: cars)", arg); return; }
+    e = (BYTE *)V.sv_ent[p];
+    if (!car_model(e, m)) strcpy(m, "car");
+    yaw = ((float *)(me + 0x2C))[1];
+    abs_pos(e, a);
+    d[0] = mp[0] + 350.0f * (float)cos(yaw) - a[0];          /* beside the player, a little above the ground */
+    d[1] = mp[1] + 80.0f - a[1];
+    d[2] = mp[2] - 350.0f * (float)sin(yaw) - a[2];
+    move_ent(e, d);
+    ((float *)(e + 0x2C))[0] = 0.0f; ((float *)(e + 0x2C))[2] = 0.0f;
+    if (yaw > -20.0f && yaw < 20.0f) ((float *)(e + 0x2C))[1] = yaw;
+    if (*V.mode == 4) g_mycar = p; else car_unlock(e);
+    logf("%s: brought car %d '%s' next to me (it was %.0f m away)", *V.mode == 4 ? "guest" : "host", p, m,
+         sqrt(d[0] * d[0] + d[2] * d[2]) / 100.0);
+    aprint("bringcar: %s (%d) is next to you", m, p);
+}
+static int sid_is_car_papers(int sid)
+{
+    static fn_smallmdl sm; char b[256];
+    if (!sm) { HMODULE v = GetModuleHandleA("vital.dll"); sm = (fn_smallmdl)GetProcAddress(v, "sidGetSmallModel"); if (!sm) sm = (fn_smallmdl)GetProcAddress(v, "?sidGetSmallModel@@YAXHPAD@Z"); }
+    if (!sm || sid <= 0 || sid >= 0x2000) return 0;
+    b[0] = 0; __try { (o_smallmdl ? o_smallmdl : sm)(sid, b); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    b[255] = 0; _strlwr(b);
+    return strstr(b, "i_photo_") != NULL;
+}
+
+/* ==== 0.16.18: spawn anything / shared cars ===============================================================
+ * Every object a map part creates goes through stCreateEntity(sm, buffer); the buffer is a named-field list
+ * ("pid", "the origin" relative to map part sm, "the angles", model, ...). One copy per (kind, model) is kept
+ * as a template while the map loads. Spawning = copy of a template, "the origin" set to the spot next to the
+ * player (converted to that map part with LocalToWindowOrigin), passed to the real stCreateEntity with a map
+ * part number > 0, so t_entity::read gives it a NEW pid (EN_GetFreePID).
+ *  - vehicles are made by the PC that asks (a guest can only drive its own objects); anything else is made
+ *    by the host (the guest asks with K_SPAWN 23), so both see it.
+ *  - shared cars (K_CARX 22): a guest that uses a host car asks for it; the host takes its car out of the world
+ *    and the guest makes the same model at the same spot, which it can drive. "Return car" does the reverse:
+ *    the host makes the guest's car again and the guest removes its copy. */
+typedef long (__cdecl *fn_pwl)(BYTE *);
+typedef void (__cdecl *fn_pwsetv)(BYTE *, char *, float *);
+typedef void (__cdecl *fn_pwsetl)(BYTE *, char *, long);
+typedef void (__cdecl *fn_pwstr)(BYTE *, char *);
+typedef int (__cdecl *fn_pwvalid)(BYTE *);
+typedef void (__fastcall *fn_l2w)(void *sm, void *edx, float *in, float *out);
+#define TM_MAX 600
+struct spawn_tmpl { DWORD type; int sm, len; char model[128]; BYTE *buf; int partial; };   /* partial: built with write(), not the map's own data */
+static struct spawn_tmpl g_tml[TM_MAX]; static int g_ntml, g_spawn_on = -1;
+static fn_pwl g_pwsize; static fn_pwsetv g_pwsetv, g_pwgetv; static fn_pwsetl g_pwsetl; static fn_pwstr g_pwmodel; static fn_pwvalid g_pwvalid;
+static fn_l2w g_l2w; static void **g_smptr;   /* SmPtr IS the array of map parts */
+static FARPROC vproc(HMODULE v, const char *a, const char *b) { FARPROC f = GetProcAddress(v, a); return f ? f : GetProcAddress(v, b); }
+static int spawn_init(void)
+{
+    HMODULE v = GetModuleHandleA("vital.dll");
+    if (g_spawn_on >= 0) return g_spawn_on;
+    g_spawn_on = 0;
+    if (!v || !GetPrivateProfileIntA("coop", "spawn_menu", 1, g_ini)) return 0;
+    g_pwsize = (fn_pwl)vproc(v, "pwGetBufferSize", "?pwGetBufferSize@@YAJPAE@Z");
+    g_pwsetv = (fn_pwsetv)vproc(v, "pwSetBufferVector", "?pwSetBufferVector@@YAXPAEPADQAM@Z");
+    g_pwgetv = (fn_pwsetv)vproc(v, "pwGetBufferVector", "?pwGetBufferVector@@YAXPAEPADQAM@Z");
+    g_pwsetl = (fn_pwsetl)vproc(v, "pwSetBufferLong", "?pwSetBufferLong@@YAXPAEPADJ@Z");
+    g_pwmodel = (fn_pwstr)vproc(v, "pwGetDrawModel", "?pwGetDrawModel@@YAXPAEPAD@Z");
+    g_pwvalid = (fn_pwvalid)vproc(v, "pwIsBufferValid", "?pwIsBufferValid@@YAHPAE@Z");
+    g_l2w = (fn_l2w)GetProcAddress(v, "?LocalToWindowOrigin@t_staticmesh@@QAEXQAM0@Z");
+    g_smptr = (void **)GetProcAddress(v, "?SmPtr@@3PAPAVt_staticmesh@@A");
+    g_spawn_on = g_pwsize && g_pwsetv && g_pwgetv && g_pwsetl && g_pwmodel && g_pwvalid && g_l2w && g_smptr && g_buftype2;
+    logf("0.16.18: spawn templates %s", g_spawn_on ? "recorded while the map loads" : "OFF (engine functions not found)");
+    return g_spawn_on;
+}
+static int spawn_wanted(DWORD t)
+{
+    return is_vehicle_type(t) || dedupe_type(t) || t == 'ecrt' || t == 'boat' || t == 'item' || t == 'eitm' || t == 'wpon';
+}
+static void spawn_record(int sm, BYTE *buf)
+{
+    DWORD t; char m[256]; int k; long len;
+    if (spawn_init() <= 0 || g_ntml >= TM_MAX || !buf || sm <= 0) return;
+    __try {
+        if (!g_pwvalid(buf)) return;
+        t = (DWORD)g_buftype2(buf);
+        if (!spawn_wanted(t) || t == 'body') return;
+        m[0] = 0; g_pwmodel(buf, m); m[127] = 0;
+        if (!m[0]) return;
+        for (k = 0; k < g_ntml; k++) if (g_tml[k].type == t && !_stricmp(g_tml[k].model, m)) return;
+        len = g_pwsize(buf);
+        if (len <= 0 || len > 65536) return;
+        g_tml[g_ntml].buf = (BYTE *)malloc(len);
+        if (!g_tml[g_ntml].buf) return;
+        memcpy(g_tml[g_ntml].buf, buf, len);
+        g_tml[g_ntml].type = t; g_tml[g_ntml].sm = sm; g_tml[g_ntml].len = len; strcpy(g_tml[g_ntml].model, m); g_tml[g_ntml].partial = 0;
+        g_ntml++;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { }
+}
+/* templates from what exists now: a save's objects come from the save file, not from map data, so after a
+ * Load almost nothing was recorded. pwNewInitBuffer(type) + the object's own write() (vtable slot found at
+ * run time: the one holding t_entity/t_unit/t_walkunit/t_npc/t_car::write) gives the same buffer the map has. */
+typedef BYTE *(__cdecl *fn_pwnew)(int);
+typedef void (__fastcall *fn_ewrite)(void *self, void *edx, BYTE *buf);
+static int g_write_idx = -1;
+static void find_write_idx(void)
+{
+    HMODULE v = GetModuleHandleA("vital.dll"), g = GetModuleHandleA("game.dll"); FARPROC w[6]; int p, i, k;
+    if (g_write_idx >= 0 || !v || !g) return;
+    w[0] = GetProcAddress(v, "?write@t_entity@@UAEXPAE@Z"); w[1] = GetProcAddress(g, "?write@t_unit@@UAEXPAE@Z");
+    w[2] = GetProcAddress(g, "?write@t_walkunit@@UAEXPAE@Z"); w[3] = GetProcAddress(g, "?write@t_npc@@UAEXPAE@Z");
+    w[4] = GetProcAddress(g, "?write@t_car@@UAEXPAE@Z"); w[5] = GetProcAddress(g, "?write@t_mhitman@@UAEXPAE@Z");
+    for (p = 1; p < 4096 && g_write_idx < 0; p++) {
+        BYTE *e = (BYTE *)V.sv_ent[p]; FARPROC *vt;
+        if (!e || IsBadReadPtr(e, 12)) continue;
+        vt = *(FARPROC **)e; if (IsBadReadPtr(vt, 64 * 4)) continue;
+        for (i = 1; i < 64 && g_write_idx < 0; i++) for (k = 0; k < 6; k++) if (w[k] && vt[i] == w[k]) { g_write_idx = i; break; }
+    }
+    logf("0.16.18: object write() is vtable slot %d", g_write_idx);
+}
+static void spawn_from_world(void)
+{
+    static fn_pwnew pwnew; HMODULE v = GetModuleHandleA("vital.dll"); int p, k, added = 0; char m[256];
+    if (spawn_init() <= 0) return;
+    if (!pwnew) pwnew = (fn_pwnew)vproc(v, "pwNewInitBuffer", "?pwNewInitBuffer@@YAPAEH@Z");
+    find_write_idx();
+    if (!pwnew || g_write_idx < 0) return;
+    for (p = 1; p < 4096 && g_ntml < TM_MAX; p++) {
+        BYTE *e = (BYTE *)V.sv_ent[p], *buf; DWORD t; int sm; long len;
+        if (!e && *V.mode == 4 && g_cl_ent && g_cl_ent[p] && !IsBadReadPtr(g_cl_ent[p], 0x940) && is_vehicle_type(*(DWORD *)((BYTE *)g_cl_ent[p] + 8)))
+            e = (BYTE *)g_cl_ent[p];                        /* guest: the host's cars too (for borrowing) */
+        if (!e || IsBadReadPtr(e, 0x940)) continue;
+        t = *(DWORD *)(e + 8);
+        if (!spawn_wanted(t) || t == 'body' || t == 0x706C6179) continue;
+        if (*V.mode == 4 && V.sv_ent[p] && g_cl_ent && g_cl_ent[p] && g_cl_ent[p] != (void *)e && p <= 0xC00) continue;
+        sm = *(short *)(e + 0x16); if (sm < 0) sm = -sm;
+        __try {
+            buf = pwnew((int)t); if (!buf) continue;
+            ((fn_ewrite)(*(FARPROC **)e)[g_write_idx])(e, NULL, buf);
+            if (!g_pwvalid(buf)) continue;
+            m[0] = 0; g_pwmodel(buf, m); m[127] = 0;
+            if (!m[0]) continue;
+            for (k = 0; k < g_ntml; k++) if (g_tml[k].type == t && !_stricmp(g_tml[k].model, m)) break;
+            if (k < g_ntml) continue;
+            len = g_pwsize(buf); if (len <= 0 || len > 65536) continue;
+            g_tml[g_ntml].buf = (BYTE *)malloc(len); if (!g_tml[g_ntml].buf) continue;
+            memcpy(g_tml[g_ntml].buf, buf, len);
+            g_tml[g_ntml].type = t; g_tml[g_ntml].sm = sm > 0 ? sm : 1; g_tml[g_ntml].len = len; strcpy(g_tml[g_ntml].model, m); g_tml[g_ntml].partial = 1;
+            g_ntml++; added++;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { static int el; if (el++ < 5) logf("spawn: could not copy object %d", p); }
+    }
+    if (added) logf("spawn: %d new templates from the objects in the world (%d in all)", added, g_ntml);
+}
+static void tmpl_label(int i, char *out)          /* "alfaromeo_taxi (car)" */
+{
+    char m[128], *a, *b, *c, nm[5]; const char *kind;
+    DWORD t = g_tml[i].type;
+    strcpy(m, g_tml[i].model); _strlwr(m);
+    a = strstr(m, ".skn") ? strstr(m, ".skn") : strstr(m, ".rf2");   /* the skin (variant) or the first model file */
+    if (a) { *a = 0; b = a; while (b > m && b[-1] != '\\' && b[-1] != ';' && b[-1] != ':') b--; }
+    else { b = strrchr(m, '\\') ? strrchr(m, '\\') + 1 : m; if ((c = strchr(b, ';')) != NULL) *c = 0; }
+    if (*b == '(') b++;
+    kind = is_vehicle_type(t) ? "vehicle" : (t == 'enpc' || t == 'mhtm' || (g_ischild && g_ischild((int)t, 0x77756E74))) ? "person" : dedupe_type(t) ? "animal" : "object";
+    tname(t, nm);
+    sprintf(out, "%s (%s %s)", b[0] ? b : "?", kind, nm);
+}
+static int tmpl_find(DWORD type, const char *model)
+{
+    int k; char a[128], b[128], *x;
+    for (k = 0; k < g_ntml; k++) if ((!type || g_tml[k].type == type) && !_stricmp(g_tml[k].model, model)) return k;
+    strncpy(a, model, 127); a[127] = 0; if ((x = strchr(a, ';')) != NULL) *x = 0;
+    for (k = 0; k < g_ntml; k++) {
+        strcpy(b, g_tml[k].model); if ((x = strchr(b, ';')) != NULL) *x = 0;
+        if ((!type || g_tml[k].type == type) && !_stricmp(a, b)) return k;
+    }
+    return -1;
+}
+static int sm_loaded(int sm) { return sm > 0 && sm < 4096 && !IsBadReadPtr(&g_smptr[sm], 4) && g_smptr[sm] && !IsBadReadPtr(g_smptr[sm], 16); }
+/* make template i at absolute position pos, facing yaw; returns the new pid (0 = failed) */
+static int spawn_make(int i, const float *pos, float yaw)
+{
+    static BYTE before[4096]; BYTE *copy; float o0[3] = { 0, 0, 0 }, smo[3], loc[3], ang[3]; int sm, p, best = 0; float bd = 1e30f;
+    if (spawn_init() <= 0 || i < 0 || i >= g_ntml || !o_mapcreate) return 0;
+    sm = g_tml[i].sm;
+    if (!sm_loaded(sm)) {                                   /* the map part of the nearest object here */
+        float d0 = 1e30f; sm = 0;
+        for (p = 1; p < 4096; p++) {
+            BYTE *e = (BYTE *)V.sv_ent[p]; float a[3], d; int s2;
+            if (!e || IsBadReadPtr(e, 0x30)) continue;
+            s2 = *(short *)(e + 0x16); if (s2 < 0) s2 = -s2;
+            if (!sm_loaded(s2)) continue;
+            abs_pos(e, a); d = (a[0] - pos[0]) * (a[0] - pos[0]) + (a[2] - pos[2]) * (a[2] - pos[2]);
+            if (d < d0) { d0 = d; sm = s2; }
+        }
+        if (!sm) { logf("spawn: no loaded map part to put it in"); return 0; }
+    }
+    __try { g_l2w(g_smptr[sm], NULL, o0, smo); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    loc[0] = pos[0] - (g_worigin ? g_worigin[0] : 0) - smo[0];
+    loc[1] = pos[1] - (g_worigin ? g_worigin[1] : 0) - smo[1];
+    loc[2] = pos[2] - (g_worigin ? g_worigin[2] : 0) - smo[2];
+    copy = (BYTE *)malloc(g_tml[i].len); if (!copy) return 0;       /* kept: an object may keep pointers into it */
+    memcpy(copy, g_tml[i].buf, g_tml[i].len);
+    for (p = 0; p < 4096; p++) before[p] = V.sv_ent[p] != NULL;
+    __try {
+        g_pwsetl(copy, "pid", 0);
+        g_pwsetv(copy, "the origin", loc);
+        g_pwgetv(copy, "the angles", ang); ang[1] = yaw; g_pwsetv(copy, "the angles", ang);
+        o_mapcreate(sm, copy);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("spawn: the game refused template %d", i); return 0; }
+    for (p = 1; p < 4096; p++) {
+        BYTE *e = (BYTE *)V.sv_ent[p]; float a[3], d;
+        if (before[p] || !e || IsBadReadPtr(e, 0x30)) continue;
+        abs_pos(e, a); d = (a[0] - pos[0]) * (a[0] - pos[0]) + (a[2] - pos[2]) * (a[2] - pos[2]);
+        if (d < bd) { bd = d; best = p; }
+    }
+    return best;
+}
+static void spot_near_me(float *pos, float *yaw, float dist)
+{
+    BYTE *me = local_player(); pos[0] = pos[1] = pos[2] = 0; *yaw = 0;
+    if (!me) return;
+    abs_pos(me, pos); *yaw = ((float *)(me + 0x2C))[1];
+    if (!(*yaw > -20.0f && *yaw < 20.0f)) *yaw = 0;
+    pos[0] += dist * (float)cos(*yaw); pos[2] -= dist * (float)sin(*yaw); pos[1] += 60.0f;
+}
+static void spawn_list(const char *filter)
+{
+    char key[64], l[200], lo[200]; int k, n = 0;
+    if (spawn_init() <= 0) { aprint("spawn: not available (spawn_menu=0 or engine functions missing)"); return; }
+    spawn_from_world();
+    strncpy(key, filter ? filter : "", 63); key[63] = 0; _strlwr(key);
+    for (k = 0; k < g_ntml && n < 150; k++) {
+        tmpl_label(k, l); strcpy(lo, l); _strlwr(lo);
+        if (key[0] && !strstr(lo, key)) continue;
+        aprint("  SPAWN %d  %s", k, l); n++;
+    }
+    aprint("spawn: %d of %d things%s. Pick one and press 'Spawn here' (or: spawn NUMBER)", n, g_ntml, n >= 150 ? " (first 150 - type a filter)" : "");
+}
+#define K_SPAWN 23
+#define K_CARX 22
+#pragma pack(push, 1)
+struct ext_spawn { struct ext_hdr h; DWORD type; char model[128]; float pos[3], yaw; };
+struct ext_carx { struct ext_hdr h; int op, pid; DWORD type; char model[128]; float pos[3], ang[3]; };
+#pragma pack(pop)
+/* 0.16.19: UseCommand(get in) refuses a car without +0x930 bit 0x40 (the player's own car) or one whose key
+ * (+0xB40, "Key SID") the player lacks - that is how the game locks cars that were not bought. Cars handed
+ * out by the admin menu / shared with the guest are made the players' own. Host only (server cars). */
+static void car_unlock(BYTE *c)
+{
+    if (!c || IsBadWritePtr(c + 0x930, 4) || IsBadWritePtr(c + 0xB40, 2)) return;
+    *(DWORD *)(c + 0x930) |= 0x40; *(short *)(c + 0xB40) = 0;
+}
+/* host: move the nearest existing car of this model to pos (absolute) and unlock it */
+static int host_bring_model(DWORD type, const char *model, const float *pos, float yaw)
+{
+    int p, best = 0; float bd = 1e30f, a[3], d[3]; char m[64]; BYTE *e;
+    for (p = 1; p <= 0xC00; p++) {
+        float dd;
+        e = (BYTE *)V.sv_ent[p];
+        if (!e || IsBadReadPtr(e, 0x1200) || *(DWORD *)(e + 8) != type || *(short *)(e + 0xC60)) continue;
+        if (!car_model(e, m) || _stricmp(m, model)) continue;
+        abs_pos(e, a); dd = (a[0] - pos[0]) * (a[0] - pos[0]) + (a[2] - pos[2]) * (a[2] - pos[2]);
+        if (dd < bd) { bd = dd; best = p; }
+    }
+    if (!best) return 0;
+    e = (BYTE *)V.sv_ent[best]; abs_pos(e, a);
+    d[0] = pos[0] - a[0]; d[1] = pos[1] + 80.0f - a[1]; d[2] = pos[2] - a[2];
+    move_ent(e, d);
+    ((float *)(e + 0x2C))[0] = 0.0f; ((float *)(e + 0x2C))[2] = 0.0f; if (yaw > -20.0f && yaw < 20.0f) ((float *)(e + 0x2C))[1] = yaw;
+    car_unlock(e);
+    logf("spawn: brought car %d '%s' (%.0f m away) and unlocked it", best, model, (float)sqrt(bd) / 100.0f);
+    return best;
+}
+
+/* ==== 0.16.20: brand-new cars, the way the game's own traffic makes them ===================================
+ * carNewFrame (game +0xA7740) creates a traffic car with: pid = EN_GetFreePID(1), buf = pwNewInitBuffer('ecar'),
+ * "pid", "flags" 0, "the origin" (window coordinates, map part 0), "mode" 3, "Scenary ID" = the car's SID,
+ * "mass" 10, "air resist" 0.1, "surf resist" 1, "energy save" 0.2, "Init State", "Init WpPID", then
+ * stCreateEntity(0, buf) and pwDeleteInitBuffer(buf). The SID gives model, look and handling - the field the old
+ * copies lacked (invisible). Every SID whose model lives in vehicles\ is offered. The new car is made the
+ * players' own (unlocked, car_unlock). Only the host creates; a guest asks the host (K_SPAWN, model "SID:n"). */
+typedef void (__cdecl *fn_sidmodel)(int sid, char *out);
+typedef void (__cdecl *fn_pwsetf)(BYTE *, char *, float);
+typedef BYTE *(__cdecl *fn_pwnew2)(int);
+typedef void (__cdecl *fn_pwdel)(BYTE *);
+typedef long (__cdecl *fn_freepid)(int);
+static short g_vsid[512]; static int g_nvsid = -1;
+static void vsid_scan(void)
+{
+    static fn_sidmodel sm; HMODULE v = GetModuleHandleA("vital.dll"); int sid; char m[512], lo[512];
+    if (g_nvsid >= 0) return;
+    g_nvsid = 0;
+    if (!sm) sm = (fn_sidmodel)vproc(v, "sidGetModel", "?sidGetModel@@YAXHPAD@Z");
+    if (!sm) { logf("newcar: sidGetModel not found"); return; }
+    for (sid = 1; sid < 0x2000 && g_nvsid < 512; sid++) {
+        m[0] = 0; __try { sm(sid, m); } __except (EXCEPTION_EXECUTE_HANDLER) { m[0] = 0; }
+        m[511] = 0; strcpy(lo, m); _strlwr(lo);
+        if (!strstr(lo, "vehicles\\") || strstr(lo, "i_photo") || strstr(lo, "inventory\\")) continue;
+        g_vsid[g_nvsid++] = (short)sid;
+    }
+    logf("newcar: %d vehicle SIDs in the game data", g_nvsid);
+}
+static void vsid_label(int sid, char *out)
+{
+    static fn_sidmodel sm; char nm[64], m[512], *a, *b;
+    if (!sm) sm = (fn_sidmodel)vproc(GetModuleHandleA("vital.dll"), "sidGetModel", "?sidGetModel@@YAXHPAD@Z");
+    sid_name(sid, nm); m[0] = 0; if (sm) __try { sm(sid, m); } __except (EXCEPTION_EXECUTE_HANDLER) { m[0] = 0; }
+    m[511] = 0; _strlwr(m);
+    a = strstr(m, ".skn") ? strstr(m, ".skn") : strstr(m, ".rf2"); if (a) *a = 0;
+    b = a ? a : m + strlen(m); while (b > m && b[-1] != '\\' && b[-1] != ';' && b[-1] != ':') b--;
+    sprintf(out, "%s (%s)", nm[0] ? nm : "?", b);
+}
+struct nc_ent { short sid; char l[120]; };
+static int nc_cmp(const void *a, const void *b) { return _stricmp(((const struct nc_ent *)a)->l, ((const struct nc_ent *)b)->l); }
+static void newcar_list(const char *filter)
+{
+    static struct nc_ent all[512]; char key[64], lo[120]; int k, n = 0, shown = 0;
+    vsid_scan();
+    strncpy(key, filter ? filter : "", 63); key[63] = 0; _strlwr(key);
+    for (k = 0; k < g_nvsid && n < 512; k++) {
+        int j, dup = 0;
+        vsid_label(g_vsid[k], all[n].l); all[n].l[119] = 0;
+        { char *bar; while ((bar = strchr(all[n].l, '|')) != NULL) *bar = ' '; }
+        strcpy(lo, all[n].l); _strlwr(lo);
+        if (key[0] && !strstr(lo, key)) continue;
+        for (j = 0; j < n; j++) if (!_stricmp(all[j].l, all[n].l)) { dup = 1; break; }   /* same name and model: listed once */
+        if (dup) continue;
+        all[n].sid = g_vsid[k]; n++;
+    }
+    qsort(all, n, sizeof all[0], nc_cmp);
+    for (k = 0; k < n; k++) { aprint("  NEWCAR %d  %s", all[k].sid, all[k].l); shown++; }
+    aprint("newcars: %d kinds of vehicle (%d game entries). Pick one and press 'Spawn car here' (or: newcar SID)", shown, g_nvsid);
+}
+static int newcar_make(int sid, const float *pos, float yaw)        /* host; pos absolute */
+{
+    static fn_pwnew2 pwnew; static fn_pwdel pwdel; static fn_pwsetf pwsetf; static fn_freepid freepid;
+    HMODULE v = GetModuleHandleA("vital.dll"); BYTE *b, *e; float w[3], ang[3] = { 0, 0, 0 }; long pid; char l[200];
+    static fn_mapcreate mk; if (*V.mode != 3 || spawn_init() <= 0) return 0;
+    if (!mk) mk = o_mapcreate ? o_mapcreate : (fn_mapcreate)vproc(GetModuleHandleA("vital.dll"), "stCreateEntity", "?stCreateEntity@@YAXHPAE@Z");
+    if (!pwnew) pwnew = (fn_pwnew2)vproc(v, "pwNewInitBuffer", "?pwNewInitBuffer@@YAPAEH@Z");
+    if (!pwdel) pwdel = (fn_pwdel)vproc(v, "pwDeleteInitBuffer", "?pwDeleteInitBuffer@@YAXPAE@Z");
+    if (!pwsetf) pwsetf = (fn_pwsetf)vproc(v, "pwSetBufferFloat", "?pwSetBufferFloat@@YAXPAEPADM@Z");
+    if (!freepid) freepid = (fn_freepid)vproc(v, "EN_GetFreePID", "?EN_GetFreePID@@YAJH@Z");
+    if (!pwnew || !pwdel || !pwsetf || !freepid) { logf("newcar: engine functions missing"); return 0; }
+    w[0] = pos[0] - (g_worigin ? g_worigin[0] : 0); w[1] = pos[1] + 100.0f - (g_worigin ? g_worigin[1] : 0); w[2] = pos[2] - (g_worigin ? g_worigin[2] : 0);
+    ang[1] = yaw;
+    __try {
+        pid = freepid(2);   /* 0.16.21: GLOBAL pid - a local one (1, as traffic uses) is never sent to guests */
+        if (pid <= 0 || pid > 0xC00) { logf("newcar: no free pid"); return 0; }
+        b = pwnew('ecar'); if (!b) return 0;
+        g_pwsetl(b, "pid", pid);
+        g_pwsetl(b, "flags", 0);
+        g_pwsetv(b, "the origin", w);
+        g_pwsetv(b, "the angles", ang);
+        g_pwsetl(b, "mode", 3);
+        g_pwsetl(b, "Scenary ID", sid);
+        pwsetf(b, "mass", 10.0f);
+        pwsetf(b, "air resist", 0.1f);
+        pwsetf(b, "surf resist", 1.0f);
+        pwsetf(b, "energy save", 0.2f);
+        g_pwsetl(b, "Init State", 0);
+        if (!mk) { pwdel(b); return 0; }
+        mk(0, b);
+        pwdel(b);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("newcar: creating SID %d faulted", sid); return 0; }
+    e = (BYTE *)V.sv_ent[pid];
+    vsid_label(sid, l);
+    if (!e) { logf("newcar: SID %d '%s' - nothing was created at pid %ld", sid, l, pid); return 0; }
+    car_unlock(e);
+    logf("newcar: SID %d '%s' created as pid %ld (type %.4s), unlocked", sid, l, pid, (char *)(e + 8));
+    return (int)pid;
+}
+static void newcar_cmd(const char *arg)
+{
+    int sid = atoi(arg), k, p; float pos[3], yaw; char l[200], key[64];
+    vsid_scan();
+    if (sid <= 0 && arg[0]) {                                  /* by name: the first match */
+        strncpy(key, arg, 63); key[63] = 0; _strlwr(key);
+        for (k = 0; k < g_nvsid; k++) { vsid_label(g_vsid[k], l); _strlwr(l); if (strstr(l, key)) { sid = g_vsid[k]; break; } }
+    }
+    for (k = 0; k < g_nvsid && g_vsid[k] != sid; k++) ;
+    if (sid <= 0 || k >= g_nvsid) { aprint("newcar SID|NAME (list them with: newcars TEXT)"); return; }
+    spot_near_me(pos, &yaw, 450.0f);
+    vsid_label(sid, l);
+    if (*V.mode == 4) {
+        struct ext_spawn m; memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_SPAWN; m.h.seq = GetTickCount();
+        m.type = 'ecar'; sprintf(m.model, "SID:%d", sid); memcpy(m.pos, pos, sizeof pos); m.yaw = yaw;
+        sync_send(0, &m, sizeof m);
+        aprint("newcar: asked the host to make a %s next to you", l);
+        return;
+    }
+    p = newcar_make(sid, pos, yaw);
+    if (p) aprint("newcar: %s made next to you (pid %d), unlocked", l, p); else aprint("newcar: %s could not be made (see log)", l);
+}
+static void spawn_cmd(const char *arg)
+{
+    int i = atoi(arg), p; float pos[3], yaw; char l[200];
+    if (spawn_init() <= 0) { aprint("spawn: not available"); return; }
+    if (!g_ntml) spawn_from_world();
+    if (arg[0] && !isdigit((unsigned char)arg[0])) {         /* by name: the first match */
+        char key[64], lo[200]; int k; strncpy(key, arg, 63); key[63] = 0; _strlwr(key); i = -1;
+        for (k = 0; k < g_ntml; k++) { tmpl_label(k, lo); _strlwr(lo); if (strstr(lo, key)) { i = k; break; } }
+    }
+    if (i < 0 || i >= g_ntml || !arg[0]) { aprint("spawn NUMBER|NAME (list with: spawnlist TEXT)"); return; }
+    spot_near_me(pos, &yaw, is_vehicle_type(g_tml[i].type) ? 400.0f : 200.0f);
+    tmpl_label(i, l);
+    if (*V.mode == 4 && (!is_vehicle_type(g_tml[i].type) || g_tml[i].partial)) {   /* the host makes / brings it */
+        struct ext_spawn m; memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_SPAWN; m.h.seq = GetTickCount();
+        m.type = g_tml[i].type; strcpy(m.model, g_tml[i].model); memcpy(m.pos, pos, sizeof pos); m.yaw = yaw;
+        sync_send(0, &m, sizeof m);
+        aprint("spawn: asked the host to make %s next to you", l);
+        return;
+    }
+    if (is_vehicle_type(g_tml[i].type) && g_tml[i].partial) {   /* 0.16.19: a car rebuilt from write() was invisible and locked */
+        p = host_bring_model(g_tml[i].type, g_tml[i].model, pos, yaw);
+        if (p) aprint("spawn: %s (pid %d) brought next to you, unlocked", l, p); else aprint("spawn: no %s in this world to bring", l);
+        return;
+    }
+    p = spawn_make(i, pos, yaw);
+    if (p && is_vehicle_type(g_tml[i].type) && V.sv_ent[p]) car_unlock((BYTE *)V.sv_ent[p]);
+    if (p) { aprint("spawn: %s made next to you (pid %d)", l, p); logf("spawn: %s -> pid %d", l, p); if (*V.mode == 4) g_mycar = p; }
+    else aprint("spawn: %s could not be made here", l);
+}
+static void spawn_rx(BYTE *b, int n)                     /* host: a guest wants something */
+{
+    struct ext_spawn *m = (struct ext_spawn *)b; int i, p; char l[200];
+    if (n < (int)sizeof *m) return;
+    m->model[127] = 0;
+    if (!strncmp(m->model, "SID:", 4)) { p = newcar_make(atoi(m->model + 4), m->pos, m->yaw); logf("newcar: guest asked for SID %s -> pid %d", m->model + 4, p); return; }
+    i = tmpl_find(m->type, m->model);
+    if (i < 0) { spawn_from_world(); i = tmpl_find(m->type, m->model); }
+    if (i < 0) { logf("spawn: guest asked for %s, which this world has no template of", m->model); return; }
+    tmpl_label(i, l);
+    if (is_vehicle_type(g_tml[i].type) && g_tml[i].partial) { p = host_bring_model(g_tml[i].type, g_tml[i].model, m->pos, m->yaw); logf("spawn: guest asked for %s -> brought car %d", l, p); return; }
+    p = spawn_make(i, m->pos, m->yaw);
+    if (p && is_vehicle_type(g_tml[i].type) && V.sv_ent[p]) car_unlock((BYTE *)V.sv_ent[p]);
+    logf("spawn: guest asked for %s -> pid %d", l, p);
+}
+/* ---- shared cars */
+static int g_carx_pend; static DWORD g_carx_t;
+static void carx_send(int host, int op, int pid, DWORD type, const char *model, const float *pos, const float *ang)
+{
+    struct ext_carx m; memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_CARX; m.h.seq = GetTickCount();
+    m.op = op; m.pid = pid; m.type = type; strncpy(m.model, model ? model : "", 127);
+    if (pos) memcpy(m.pos, pos, sizeof m.pos); if (ang) memcpy(m.ang, ang, sizeof m.ang);
+    sync_send(host, &m, sizeof m);
+}
+static void car_borrow(int pid)                           /* guest: ask the host for its car */
+{
+    BYTE *c; char m[128]; float a[3];
+    if (*V.mode != 4) { aprint("borrow: guest only - the host can use its cars already"); return; }
+    if (pid <= 0) {                                       /* the nearest host car within 15 m */
+        BYTE *me = local_player(); float mp[3], bd = 1500.0f * 1500.0f; int p; pid = 0;
+        if (!me) return; abs_pos(me, mp);
+        for (p = 1; p <= 0xC00; p++) {
+            BYTE *e = g_cl_ent ? (BYTE *)g_cl_ent[p] : NULL; float d;
+            if (!e || V.sv_ent[p] || IsBadReadPtr(e, 0x940) || !is_vehicle_type(*(DWORD *)(e + 8))) continue;
+            abs_pos(e, a); d = (a[0] - mp[0]) * (a[0] - mp[0]) + (a[2] - mp[2]) * (a[2] - mp[2]);
+            if (d < bd) { bd = d; pid = p; }
+        }
+        if (!pid) { aprint("borrow: no host car within 15 m"); return; }
+    }
+    c = (BYTE *)g_cl_ent[pid];
+    if (!c || IsBadReadPtr(c, 0x940)) { aprint("borrow: %d is not a host car here", pid); return; }
+    if (!car_model(c, m)) m[0] = 0;
+    abs_pos(c, a);
+    carx_send(0, 1, pid, *(DWORD *)(c + 8), m, a, (float *)(c + 0x2C));
+    g_carx_pend = pid; g_carx_t = GetTickCount();
+    aprint("borrow: asked the host for car %d...", pid);
+}
+static void car_return(void)                              /* guest: give my (borrowed / own) car to the host */
+{
+    BYTE *e; char m[128]; float a[3];
+    if (*V.mode != 4) { aprint("return: guest only"); return; }
+    if (!g_mycar || !own_vehicle(g_mycar)) { aprint("return: you have no car of your own here"); return; }
+    e = (BYTE *)V.sv_ent[g_mycar];
+    { BYTE *me = local_player(); if (me && *(short *)(me + 0x101CE) == g_mycar) { aprint("return: get out of the car first"); return; } }
+    if (!car_model(e, m)) { aprint("return: unknown car model"); return; }
+    abs_pos(e, a);
+    carx_send(0, 3, g_mycar, *(DWORD *)(e + 8), m, a, (float *)(e + 0x2C));
+    aprint("return: handing car %d to the host...", g_mycar);
+}
+static void carx_rx(int host, BYTE *b, int n)
+{
+    struct ext_carx *m = (struct ext_carx *)b; int i, p; static int logs;
+    if (n < (int)sizeof *m) return;
+    m->model[127] = 0;
+    if (host && m->op == 1) {                              /* guest takes our car */
+        BYTE *e = (m->pid > 0 && m->pid < 4096) ? (BYTE *)V.sv_ent[m->pid] : NULL, *me = local_player();
+        if (!e || IsBadReadPtr(e, 0x940) || !is_vehicle_type(*(DWORD *)(e + 8))) { carx_send(1, 9, m->pid, 0, "that car is gone", NULL, NULL); return; }
+        if (me && *(short *)(me + 0x101CE) == m->pid) { carx_send(1, 9, m->pid, 0, "the host is driving it", NULL, NULL); return; }
+        abs_pos(e, m->pos); memcpy(m->ang, e + 0x2C, 12);
+        if (g_enremove) g_enremove(e);
+        carx_send(1, 2, m->pid, m->type, m->model, m->pos, m->ang);
+        logf("host: car %d '%s' handed to the guest", m->pid, m->model);
+    } else if (!host && m->op == 2) {                      /* the host gave it: make ours */
+        spawn_from_world();
+        i = tmpl_find(is_vehicle_type(m->type) ? m->type : 0, m->model);
+        if (i < 0) i = tmpl_find(0, m->model);
+        p = i >= 0 ? spawn_make(i, m->pos, m->ang[1]) : 0;
+        g_carx_pend = 0;
+        if (p) { g_mycar = p; aprint("borrow: the car is yours now - press Use on it to get in"); logf("guest: host car %d is now my car %d", m->pid, p); }
+        else { aprint("borrow: could not make that car here (no template for %s) - giving it back", m->model); carx_send(0, 3, 0, m->type, m->model, m->pos, m->ang); }
+    } else if (host && m->op == 3) {                       /* guest gives a car back: make it here */
+        spawn_from_world();
+        i = tmpl_find(is_vehicle_type(m->type) ? m->type : 0, m->model);
+        if (i < 0) i = tmpl_find(0, m->model);
+        p = i >= 0 ? spawn_make(i, m->pos, m->ang[1]) : 0;
+        carx_send(1, p ? 4 : 9, m->pid, m->type, p ? m->model : "the host has no template for that car", m->pos, m->ang);
+        logf("host: guest returned car '%s' -> pid %d", m->model, p);
+    } else if (!host && m->op == 4) {                      /* the host has it: remove ours */
+        if (m->pid > 0 && own_vehicle(m->pid)) { if (g_enremove) g_enremove((BYTE *)V.sv_ent[m->pid]); if (g_mycar == m->pid) g_mycar = 0; }
+        aprint("return: the host has the car now");
+    } else if (!host && m->op == 9) {
+        g_carx_pend = 0; aprint("car: %s", m->model);
+    }
+    if (logs++ < 40) logf("car hand-over: op %d pid %d '%s'", m->op, m->pid, m->model);
+}
+
+/* ==== 0.16.19: cars through the engine's own vehicle code =================================================
+ * What the game already does (game.dll, read from the code):
+ *  - "use car" on a client: VehicleUse (+0xCD8C0) sends msg 0x99 {0, player, car, cmd, flag} to the server;
+ *    the server's msgVehicleUse calls car->UseCommand(machine, player, cmd, flag) (vtable +0x100). cmd 2 = get
+ *    in: the car stores its driver (+0xC60), joins the player's side, goes on the player's car list
+ *    (VehicleStackAdd, so it is saved) and tells the player's machine "attached" (0x99 sub 1). cmd 7 = get out:
+ *    the car finds a free spot beside it, clears the driver and sends "detached" (0x99 sub 2 + the spot).
+ *  - "attached" makes the player run svGetInCar -> StateGetInCar, which points the client's focus 0/1/4 at the
+ *    car. "detached" runs svGetOutCar(spot) and points the focus back at the player.
+ *  - driving: the client's copy of the car (cl_ent) collects the keys every frame (t_car::clRcvMsg 3: steer
+ *    +0xB50, throttle +0xB54, key flags +0xB58, key events +0xB5C/+0xB60, mouse steer +0x11D8); the server's
+ *    t_car::StateManual copies that block (0x110 bytes) from cl_ent into the server car and clears it. The
+ *    car's movement then reaches every client through the normal entity updates (t_car::writemsg/readmsg).
+ * The only part that never worked over the network is that last hand-over: the server reads the keys from
+ * ITS OWN client copy of the car, so a guest's keys never reached the host.
+ * Now: the guest's use of a host car goes to the host (K_NCAR), which calls the car's own UseCommand with the
+ * guest's player; the guest's keys go to the host every frame (K_CARIN) and are put into the host's client
+ * copy of that car, where StateManual picks them up. The car stays the host's car - one car for everyone. */
+#define K_NCAR 24
+#define K_CARIN 25
+#pragma pack(push, 1)
+struct ext_ncar { struct ext_hdr h; int op, car, pid; float o[3]; char txt[64]; };   /* 2 in, 7 out | 12 ok in, 17 ok out, 9 error */
+struct ext_carin { struct ext_hdr h; int car; DWORD flags; float steer, thr, mouse; int nq; BYTE q[32]; };
+#pragma pack(pop)
+typedef void (__fastcall *fn_usecmd)(void *self, void *edx, int mid, int pid, int cmd, int flag);
+typedef void (__fastcall *fn_svrcv)(void *self, void *edx, int msg, void *a, void *b);
+typedef void (__fastcall *fn_this)(void *self, void *edx);
+static int g_ncar_on = -1, g_drive_car, g_ncar_pend_car, g_ncar_pend_op, g_ncar_tries; static DWORD g_ncar_pend_t;
+static BYTE *g_sgic_tramp; static DWORD g_testkeys_until;
+static int jmp_patch(BYTE *at, const BYTE *expect, int n, void *to, BYTE **tramp);
+static int ncar_on(void) { if (g_ncar_on < 0) g_ncar_on = GetPrivateProfileIntA("coop", "share_cars", 1, g_ini); return g_ncar_on; }
+static int is_host_car(int c)
+{
+    BYTE *e;
+    if (c <= 0 || c > 0xC00 || !g_cl_ent || V.sv_ent[c]) return 0;
+    e = (BYTE *)g_cl_ent[c];
+    return e && !IsBadReadPtr(e, 0x1200) && is_vehicle_type(*(DWORD *)(e + 8));
+}
+static void ncar_send(int host, int op, int car, int pid, const float *o, const char *txt)
+{
+    struct ext_ncar m;
+    memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_NCAR; m.h.seq = GetTickCount();
+    m.op = op; m.car = car; m.pid = pid; if (o) memcpy(m.o, o, sizeof m.o); if (txt) strncpy(m.txt, txt, sizeof m.txt - 1);
+    sync_send(host, &m, sizeof m);
+}
+static void ncar_request(int car, int cmd)          /* guest */
+{
+    char nm[64];
+    if (!car_model((BYTE *)g_cl_ent[car], nm)) strcpy(nm, "car");
+    g_ncar_pend_car = car; g_ncar_pend_op = cmd; g_ncar_pend_t = GetTickCount(); g_ncar_tries = 1;
+    ncar_send(0, cmd, car, V.clfocus(10), NULL, NULL);
+    logf("guest: asked the host to %s its car %d '%s'", cmd == 2 ? "let me drive" : "let me out of", car, nm);
+}
+/* guest: StateGetInCar reads the car from sv_ent (its yaw, +0x30); a host car is only in cl_ent here. */
+static void __fastcall my_sgic(BYTE *self, void *edx)
+{
+    int c = *(short *)(self + 0x101CE), lent = 0;
+    if (*V.mode == 4 && c > 0 && c < 4096 && !V.sv_ent[c] && g_cl_ent && g_cl_ent[c]) { V.sv_ent[c] = g_cl_ent[c]; lent = 1; }
+    ((fn_this)g_sgic_tramp)(self, edx);
+    if (lent && V.sv_ent[c] == g_cl_ent[c]) V.sv_ent[c] = NULL;
+}
+static BYTE *host_guest_for_car(BYTE *car, int *pid)
+{
+    int p, best = 0; float bd = 1e30f, a[3], b[3];
+    abs_pos(car, a);
+    for (p = 1; p < 4096; p++) {
+        BYTE *e = (BYTE *)V.sv_ent[p]; float d;
+        if (!is_guest_player(e)) continue;
+        abs_pos(e, b); d = (a[0] - b[0]) * (a[0] - b[0]) + (a[2] - b[2]) * (a[2] - b[2]);
+        if (d < bd) { bd = d; best = p; }
+    }
+    *pid = best;
+    return best ? (BYTE *)V.sv_ent[best] : NULL;
+}
+static void host_ncar_rx(BYTE *b, int n)
+{
+    struct ext_ncar *m = (struct ext_ncar *)b; BYTE *c, *pe; int pid = 0, mid, drv; char nm[64]; float o[3];
+    if (n < (int)sizeof *m || m->car <= 0 || m->car >= 4096) return;
+    c = (BYTE *)V.sv_ent[m->car];
+    if (!c || IsBadReadPtr(c, 0x1200) || !is_vehicle_type(*(DWORD *)(c + 8)) || !(*(DWORD *)(c + 0x38) & 0x100000)) {
+        ncar_send(1, 9, m->car, 0, NULL, "that is not a car the host can lend"); return; }
+    if (!car_model(c, nm)) strcpy(nm, "car");
+    pe = host_guest_for_car(c, &pid);
+    if (!pe) { ncar_send(1, 9, m->car, 0, NULL, "the host has no copy of your player"); return; }
+    mid = *(int *)(pe + 0x1A4); drv = *(short *)(c + 0xC60);
+    if (m->op == 2) {
+        if (drv && drv != pid) { ncar_send(1, 9, m->car, pid, NULL, "someone is driving that car"); return; }
+        if (drv != pid) car_unlock(c);                         /* shared: the guest may drive any host car */
+        if (drv != pid) __try { ((fn_usecmd)(*(BYTE ***)c)[0x100 / 4])(c, NULL, mid, pid, 2, 0); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("host: UseCommand(get in) faulted"); }
+        if (*(short *)(c + 0xC60) == pid) {
+            logf("host: guest player %d (machine %d) drives my car %d '%s' (the car's own UseCommand)", pid, mid, m->car, nm);
+            ncar_send(1, 12, m->car, pid, NULL, nm);
+        } else ncar_send(1, 9, m->car, pid, NULL, "the game said no (locked car? needs its key?)");
+    } else if (m->op == 7) {
+        if (drv == pid) __try { ((fn_usecmd)(*(BYTE ***)c)[0x100 / 4])(c, NULL, mid, pid, 7, 0); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("host: UseCommand(get out) faulted"); }
+        if (*(short *)(c + 0xC60) == pid) { ncar_send(1, 9, m->car, pid, NULL, "slow down to get out"); return; }
+        {   float yaw = ((float *)(c + 0x2C))[1];
+            abs_pos(c, o); o[0] += 260.0f * (float)cos(yaw); o[2] -= 260.0f * (float)sin(yaw); o[1] += 80.0f; }
+        logf("host: guest player %d got out of my car %d '%s'", pid, m->car, nm);
+        ncar_send(1, 17, m->car, pid, o, nm);
+    }
+}
+static void guest_ncar_rx(BYTE *b, int n)
+{
+    struct ext_ncar *m = (struct ext_ncar *)b; int me = V.clfocus(10); BYTE *pe = (me > 0 && me < 4096) ? (BYTE *)V.sv_ent[me] : NULL;
+    if (n < (int)sizeof *m) return;
+    m->txt[sizeof m->txt - 1] = 0;
+    if (m->car == g_ncar_pend_car) g_ncar_pend_car = 0;
+    if (m->op == 9) { logf("guest: host car %d: %s", m->car, m->txt); aprint("car: %s", m->txt); return; }
+    if (!pe || !is_play(pe)) { logf("guest: car answer but no local player"); return; }
+    if (m->pid != me) logf("guest: note - the host knows my player as %d, here it is %d", m->pid, me);
+    if (m->op == 12) {
+        if (*(short *)(pe + 0x101CE) != m->car)
+            __try { ((fn_svrcv)(*(BYTE ***)pe)[0x20 / 4])(pe, NULL, 0xFA0, (void *)(INT_PTR)m->car, NULL); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("guest: get-in faulted"); }
+        g_drive_car = m->car;
+        logf("guest: I drive the host's car %d '%s' (in: %d)", m->car, m->txt, *(short *)(pe + 0x101CE));
+        aprint("you drive the host's %s - it is the same car on both PCs", m->txt);
+    } else if (m->op == 17) {
+        float w[3]; int k;
+        for (k = 0; k < 3; k++) w[k] = m->o[k] - (g_worigin ? g_worigin[k] : 0);
+        if (*(short *)(pe + 0x101CE) == m->car)
+            __try { ((fn_svrcv)(*(BYTE ***)pe)[0x20 / 4])(pe, NULL, 0xFA1, w, NULL); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("guest: get-out faulted"); }
+        g_drive_car = 0;
+        logf("guest: out of the host's car %d (in: %d)", m->car, *(short *)(pe + 0x101CE));
+    }
+}
+static struct { int car; DWORD t, flags; float steer, thr, mouse; int nq; BYTE q[32]; } g_cin[8];
+static void host_carin_rx(BYTE *b, int n)
+{
+    struct ext_carin *m = (struct ext_carin *)b; int i, k, f = -1;
+    if (n < (int)sizeof *m || m->car <= 0 || m->car >= 4096 || m->nq < 0 || m->nq > 32) return;
+    for (i = 0; i < 8; i++) if (g_cin[i].car == m->car) { f = i; break; }
+    if (f < 0) for (i = 0; i < 8; i++) if (!g_cin[i].car || GetTickCount() - g_cin[i].t > 5000) { f = i; g_cin[i].car = m->car; g_cin[i].nq = 0; break; }
+    if (f < 0) return;
+    g_cin[f].t = GetTickCount(); g_cin[f].flags = m->flags; g_cin[f].steer = m->steer; g_cin[f].thr = m->thr; g_cin[f].mouse = m->mouse;
+    for (k = 0; k < m->nq && g_cin[f].nq < 32; k++) g_cin[f].q[g_cin[f].nq++] = m->q[k];
+}
+static void host_carin_tick(void)
+{
+    static int logs; int i, k; DWORD now = GetTickCount();
+    for (i = 0; i < 8; i++) {
+        BYTE *c, *cl; int drv, q;
+        if (!g_cin[i].car || now - g_cin[i].t > 300) continue;
+        c = (BYTE *)V.sv_ent[g_cin[i].car]; cl = g_cl_ent ? (BYTE *)g_cl_ent[g_cin[i].car] : NULL;
+        if (!c || !cl || IsBadWritePtr(cl, 0x1200)) continue;
+        drv = *(short *)(c + 0xC60);
+        if (drv <= 0 || drv >= 4096 || !is_guest_player((BYTE *)V.sv_ent[drv])) continue;
+        *(float *)(cl + 0xB50) = g_cin[i].steer; *(float *)(cl + 0xB54) = g_cin[i].thr;
+        *(DWORD *)(cl + 0xB58) |= g_cin[i].flags; *(float *)(cl + 0x11D8) = g_cin[i].mouse;
+        q = *(int *)(cl + 0xB5C);
+        for (k = 0; k < g_cin[i].nq && q >= 0 && q < 0xF0; k++) cl[0xB60 + q++] = g_cin[i].q[k];
+        *(int *)(cl + 0xB5C) = q; g_cin[i].nq = 0;
+        if (logs < 6 && (g_cin[i].steer != 0 || g_cin[i].thr != 0)) { logs++; logf("host: guest's keys into car %d: steer %.2f throttle %.2f flags %X", g_cin[i].car, g_cin[i].steer, g_cin[i].thr, g_cin[i].flags); }
+    }
+}
+static void guest_drive_tick(void)
+{
+    static float as, at; static DWORD af, last; static int frames, nq, logs; static BYTE q[32];
+    BYTE *me, *cl, *rb; int c, k, n; DWORD now = GetTickCount();
+    if (!ncar_on()) return;
+    if (g_ncar_pend_car && now - g_ncar_pend_t > 1500) {
+        if (g_ncar_tries++ < 3) { g_ncar_pend_t = now; ncar_send(0, g_ncar_pend_op, g_ncar_pend_car, V.clfocus(10), NULL, NULL); }
+        else { logf("guest: the host did not answer about car %d", g_ncar_pend_car); aprint("car: the host did not answer"); g_ncar_pend_car = 0; }
+    }
+    me = local_player(); if (!me) return;
+    c = *(short *)(me + 0x101CE);
+    if (!is_host_car(c)) { g_drive_car = 0; return; }
+    g_drive_car = c; cl = (BYTE *)g_cl_ent[c];
+    if (g_testkeys_until && (int)(g_testkeys_until - now) > 0) *(float *)(cl + 0xB54) += 1.0f;   /* TEST: throttle */
+    as += *(float *)(cl + 0xB50); at += *(float *)(cl + 0xB54); af |= *(DWORD *)(cl + 0xB58) & ~4u;
+    n = *(int *)(cl + 0xB5C);
+    for (k = 0; k < n && k < 0xF0 && nq < 32; k++) q[nq++] = cl[0xB60 + k];
+    memset(cl + 0xB50, 0, 0x110);
+    frames++;
+    memcpy(me + 0x20, cl + 0x20, 12);                       /* the driver rides along (and the host's copy with it) */
+    rb = *(BYTE **)(me + 0x928); if (rb && !IsBadWritePtr(rb + 0xFC, 12)) memcpy(rb + 0xFC, cl + 0x20, 12);
+    if (now - last >= 15 && frames) {
+        struct ext_carin m;
+        memset(&m, 0, sizeof m); m.h.magic = SYNC_MAGIC; m.h.kind = K_CARIN; m.h.seq = now;
+        m.car = c; m.flags = af; m.steer = as / frames; m.thr = at / frames; m.mouse = *(float *)(cl + 0x11D8); m.nq = nq; memcpy(m.q, q, nq);
+        sync_send(0, &m, sizeof m);
+        if (logs < 6 && (m.steer != 0 || m.thr != 0)) { logs++; logf("guest: my keys for host car %d: steer %.2f throttle %.2f", c, m.steer, m.thr); }
+        last = now; as = at = 0; af = 0; frames = 0; nq = 0;
+    }
+}
+
+static void ncar_cmd(const char *what, const char *arg)    /* admin: drive [TEXT|PID] | getout | testkeys SECS */
+{
+    BYTE *me = local_player(); float mp[3]; int p, best = 0; float bd = 1e30f; char m[64], key[64];
+    if (*V.mode != 4) { aprint("%s: only on the guest (the host just gets in)", what); return; }
+    if (!ncar_on()) { aprint("%s: share_cars=0", what); return; }
+    if (!strcmp(what, "getout")) { if (g_drive_car) ncar_request(g_drive_car, 7); else aprint("getout: not in a host car"); return; }
+    if (!strcmp(what, "testkeys")) { int secs = atoi(arg) > 0 ? atoi(arg) : 3; g_testkeys_until = GetTickCount() + secs * 1000; aprint("testkeys: throttle held for %d s (TEST)", secs); return; }
+    if (!me) { aprint("drive: no local player"); return; }
+    abs_pos(me, mp); strncpy(key, arg, 63); key[63] = 0; _strlwr(key);
+    if (atoi(arg) > 0) best = atoi(arg);
+    else for (p = 1; p <= 0xC00; p++) {
+        float a[3], d;
+        if (!is_host_car(p)) continue;
+        if (key[0]) { if (!car_model((BYTE *)g_cl_ent[p], m)) continue; _strlwr(m); if (!strstr(m, key)) continue; }
+        abs_pos((BYTE *)g_cl_ent[p], a); d = (a[0] - mp[0]) * (a[0] - mp[0]) + (a[2] - mp[2]) * (a[2] - mp[2]);
+        if (d < bd) { bd = d; best = p; }
+    }
+    if (!is_host_car(best)) { aprint("drive: no host car found"); return; }
+    ncar_request(best, 2);
+}
+static void install_ncar_guest(BYTE *g)
+{
+    static const BYTE want[] = { 0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1 };
+    if (!ncar_on()) { logf("0.16.19: shared cars off (share_cars=0)"); return; }
+    logf("0.16.19: host cars are driven through the game's own vehicle code%s",
+         jmp_patch(g + 0x753D0, want, sizeof want, (void *)my_sgic, &g_sgic_tramp) ? "" : " - StateGetInCar bytes differ, NOT installed");
+    if (!g_sgic_tramp) g_ncar_on = 0;
 }
 
 static void __cdecl my_taxi(DWORD smid)
@@ -4045,6 +6015,10 @@ static void install_014(BYTE *g, int host)
         if (g[0xC3EF0] == 0x66) logf("host: door click log %s", patch_call(g + 0x198FB, g + 0xC3EF0, (void *)host_cdoor) ? "on" : "not installed");
         o_bmshot = (fn_bmshot)(g + 0xA5430);
         logf("host: guest hits %s", patch_call(g + 0x18F4D, g + 0xA5430, (void *)my_bmshot) ? "logged, guest player counts as a player" : "hook not installed");
+        {   char tv[32]; int second = patch_call(g + 0x3C98B, g + 0xA5430, (void *)my_bmshot);
+            GetPrivateProfileStringA("coop", "enemy_toughness", "0", tv, sizeof tv, g_ini); g_tough_ini = (float)atof(tv);
+            logf("0.16.13: enemy toughness %s (second hit path %s)", g_tough_ini > 0 ? tv : "auto: 1 + 0.5 per extra player", second ? "hooked" : "not hooked");
+        }
         return;
     }
     if (GetPrivateProfileIntA("coop", "client_shoot_host_npcs", 1, g_ini)) {
@@ -4073,6 +6047,7 @@ static void install_014(BYTE *g, int host)
     }
     if (GetPrivateProfileIntA("coop", "client_use_vehicles", 1, g_ini))
         logf("guest: own vehicles usable %s", jmp_patch(g + 0xCD8C0, vu, sizeof vu, (void *)my_vehuse, &g_vehuse_tramp) ? "(VehicleUse hooked)" : "- NOT installed (bytes differ)");
+    install_ncar_guest(g);
 }
 
 /* 0.15.1: which actors are NOT shared. Every 30 s (10 times): per type, how many this machine runs itself
@@ -4138,6 +6113,8 @@ static void world_sync_tick(void)
         install_0166(g, host);
         install_0169(g, host);
         install_01612(g, host);
+        install_01616(g, host);
+        install_rewards(g);
         if (host) hook_game_msgout(g);
     }
     ready = host || *((BYTE *)GetModuleHandleA(NULL) + 0xDE3928);
@@ -4157,7 +6134,7 @@ static void world_sync_tick(void)
     tick_015(g, host, ready);
     if (!host && ready) interact_tick();
     if (host && ready && g_sens_on) host_guest_ai_tick();
-    if (host && ready && g_sync != INVALID_SOCKET) { host_dead_tick(); host_apos_tick(); host_vpos_tick(); host_restock_tick(); }
+    if (host && ready && g_sync != INVALID_SOCKET) { host_dead_tick(); host_apos_tick(); host_vpos_tick(); host_restock_tick(); host_carin_tick(); }
     if (!host && ready && g_sync != INVALID_SOCKET) guest_misc_tick();
     if (host && ready && g_sync != INVALID_SOCKET) inv_host_tick();
     if (!host && ready && g_sync != INVALID_SOCKET) guest_have_tick();
@@ -4455,19 +6432,25 @@ static DWORD WINAPI probe_thread(LPVOID u)
         Sleep(2000);
         if (!th) { logf("probe: cannot open main thread"); return 0; }
         c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        SuspendThread(th);
-        if (!GetThreadContext(th, &c)) { ResumeThread(th); continue; }
-        addr_name(c.Eip, nm); sprintf(line, "probe: eip=%s", nm);
-        ebp = (DWORD *)c.Ebp;
-        for (i = 0; i < 14 && ebp; i++) {
-            DWORD ret, *next;
-            if (IsBadReadPtr(ebp, 8)) break;
-            next = (DWORD *)ebp[0]; ret = ebp[1];
-            addr_name(ret, nm); strcat(line, " < "); strcat(line, nm);
-            if (next <= ebp) break;
-            ebp = next;
+        {   /* 0.16.15: while the main thread is suspended only raw values are copied. Naming them
+             * (GetModuleHandleEx = loader lock) waited forever when the main thread was suspended
+             * holding that lock (loading files), and the game froze for good. */
+            DWORD rets[15]; int nr = 0, k;
+            SuspendThread(th);
+            if (!GetThreadContext(th, &c)) { ResumeThread(th); continue; }
+            rets[nr++] = c.Eip;
+            ebp = (DWORD *)c.Ebp;
+            for (i = 0; i < 14 && ebp; i++) {
+                DWORD *next;
+                if (IsBadReadPtr(ebp, 8)) break;
+                next = (DWORD *)ebp[0]; rets[nr++] = ebp[1];
+                if (next <= ebp) break;
+                ebp = next;
+            }
+            ResumeThread(th);
+            addr_name(rets[0], nm); sprintf(line, "probe: eip=%s", nm);
+            for (k = 1; k < nr; k++) { addr_name(rets[k], nm); strcat(line, " < "); strcat(line, nm); }
         }
-        ResumeThread(th);
         if (vit) {
             char st[96];
             sprintf(st, " | attached=%d v8988=%d", *(int *)(vit + 0xAB977C), *(int *)(vit + 0xAB8988));
@@ -4570,10 +6553,11 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID r)
         sprintf(lp, "%sCoopTest", g_dir); CreateDirectoryA(lp, NULL);
         sprintf(lp, "%sCoopTest\\bp_coop_%lu.log", g_dir, GetCurrentProcessId());
         g_log = fopen(lp, "w");
-        logf("bp_coop 0.16.12 loaded, pid %lu. mode=%s host_ip=%s name=%s max_players=%d two_instances=%d",
+        logf("bp_coop 0.16.23 loaded, pid %lu. mode=%s host_ip=%s name=%s max_players=%d two_instances=%d",
              GetCurrentProcessId(), g_mode, g_ip, g_name, g_maxplayers, g_two);
         install_hooks();
         g_main_tid = GetCurrentThreadId();
+        hook_frame_limiter();
         if (GetPrivateProfileIntA("coop", "log_console", 0, g_ini)) hook_console();
         if (_stricmp(g_mode, "off") && GetPrivateProfileIntA("coop", "net_guard", 1, g_ini)) hook_netguard();
         if (!_stricmp(g_mode, "host") && GetPrivateProfileIntA("coop", "host_reject_guest_creates", 1, g_ini)) hook_create_check();
