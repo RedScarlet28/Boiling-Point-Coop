@@ -1,5 +1,7 @@
 # Boiling Point: Road to Hell — Co-op mod
 
+![Boiling Point co-op gameplay](media/coop-showcase.gif)
+
 > **⚠ Early alpha.** This is a work-in-progress experiment. Expect desyncs, crashes and broken saves.
 > Back up your `Save` folder before playing. Tested mostly with two copies of the game on one PC.
 
